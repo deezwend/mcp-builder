@@ -16,6 +16,8 @@ mod/logs/
 *_out/
 # distribution copy (written by tools/sync_server.py)
 mcpbuilder-share/mcp-server/
+# preview output
+examples/out/
 # local machine settings
 /.mcp.json
 .agents/**/__pycache__/

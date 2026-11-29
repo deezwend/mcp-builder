@@ -2,6 +2,26 @@
 
 Tarih: 29 Kasım 2026
 
+## Uygulama durumu (29 Kasım 2026)
+
+Altı aşamanın **kodu yazıldı**. Oyun açılmadan yapılan testler geçiyor. **Oyun içinde henüz hiçbir yeni özellik
+denenmedi**, çünkü yeni mod yüklenmeden denenemiyor.
+
+| Aşama | Kod | Oyun dışı test | Oyun içi |
+|---|---|---|---|
+| 1 Güvenli zemin | tamam | derlenen 0.3.0, kurulu jar ile birebir aynı | — |
+| 2 Bağlantılar, kuru çalıştırma | tamam | 20.000 rastgele inşa ve geri alma planla aynı | bekliyor |
+| 3 Geçilebilirlik | tamam | alçak tavan, kapıda blok, merdiven senaryoları | bekliyor |
+| 4 Şekil denetimi, tuzak kapısı | tamam | süsler dört yönde gerçek şekillerle | bekliyor |
+| 5 Şekil derleyici | tamam | öngörülen basamak şekilleri oyun koduyla aynı | bekliyor |
+| 6 Kamera, yapı denemesi | kod ve örnek yapı hazır | örnek salon sanal oyuncuyla gezildi | bekliyor |
+
+Aşama 6'nın "gerçek yapı" şartı henüz **tamamlanmadı**: örnek salon özgün bir tasarım. Gerçek bir yapı,
+referans fotoğrafları ve senin görsel onayın gerekiyor.
+
+Oyun dışı testlerdeki komut çalıştırma, oyunun kaynak kodundan okunarak taklit edildi; sunucudaki eklentiler
+farklı davranabilir.
+
 ## Hedefler
 
 1. Çit, duvar, cam paneli, basamak ve tuzak kapıları doğru yerleşsin ve doğru bağlansın.
@@ -134,8 +154,8 @@ Bu bölüm kod okumaya dayanıyor. Hiçbiri oyunda test edilmedi, mod da yeniden
 
 ## Riskler ve açık sorular
 
-- `strict` seçeneğinin bu sürümdeki davranışı denenmedi. Uygun çıkmazsa gönderim sırası ve inşa sonrası onarım yöntemi gerekir.
-- Merdivendeki 3 blok boşluk kuralı geometri hesabına dayanıyor; oyunda doğrulanmalı.
+- `strict` oyun kaynağında doğrulandı (komşu ve şekil güncellemesi yapmıyor), ama oyunda denenmedi. Sunucu sunmuyorsa mod eski yöntemle gönderir.
+- Merdiven kuralı (2 boş blok + üçüncünün alttaki 0,8'i) hesaba ve sanal oyuncuya dayanıyor; oyunda elle doğrulanmalı.
 - 2×2×2 yöntemi her şekli veremez. Dikey yarım blok yok, ince detaylar ayrı kural ister.
 - Büyük yapılarda yol araması ve kuru çalıştırma yavaşlayabilir; yapıyı bölümlere ayırmak gerekebilir.
-- Kameranın modda nasıl uygulanacağı henüz araştırılmadı.
+- Kamera yalnızca istemcide yaşayan bir nesneyle yapıldı; görüntü alınırken (birkaç saniye) oyuncu yönlendirilemez. Uzak açılarda parçaların yüklenmesi için `wait_ticks` artırılabilir.

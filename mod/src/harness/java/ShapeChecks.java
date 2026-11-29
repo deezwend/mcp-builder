@@ -15,8 +15,21 @@ final class ShapeChecks {
    static void run() {
       System.out.println("trapdoor decorations");
       decorations();
+      System.out.println("camera angles");
+      cameraAngles();
       System.out.println("support");
       support();
+   }
+
+   private static void cameraAngles() {
+      var eye = new net.minecraft.world.phys.Vec3(0, 10, 0);
+      Object[][] cases = {{0, 10, 5, 0.0, 0.0}, {-5, 10, 0, 90.0, 0.0}, {5, 10, 0, -90.0, 0.0}, {0, 5, 5, 0.0, 45.0}};
+      for (Object[] c : cases) {
+         float[] a = com.mcpbuilder.client.FreeCamera.lookAt(eye,
+            new net.minecraft.world.phys.Vec3((Integer)c[0], (Integer)c[1], (Integer)c[2]));
+         Harness.check("camera looking at " + c[0] + "," + c[1] + "," + c[2] + " has yaw " + c[3] + " pitch " + c[4],
+            Math.abs(a[0] - (Double)c[3]) < 0.01 && Math.abs(a[1] - (Double)c[4]) < 0.01, a[0] + " " + a[1]);
+      }
    }
 
    private static AABB box(BlockState state, BlockPos pos) {

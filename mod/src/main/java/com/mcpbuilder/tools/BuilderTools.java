@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcpbuilder.Config;
 import com.mcpbuilder.client.BuildQueue;
+import com.mcpbuilder.client.FreeCamera;
 import com.mcpbuilder.mcp.McpHttpServer;
 import com.mcpbuilder.mcp.Tool;
 import com.mcpbuilder.mcp.ToolException;
@@ -425,8 +426,9 @@ public final class BuilderTools {
       tools.add(
          new Tool(
             "take_screenshot",
-            "Capture the player's current Minecraft viewport as a PNG image (returns metadata + base64 image content for visual inspection).",
+            "Capture a PNG of the player's view, or of a free camera={pos:[x,y,z], look_at:[x,y,z] (or yaw, pitch)}: the player does not move and nothing is sent to the server. Chunks must be loaded around the player.",
             Schema.object()
+               .prop("camera", Schema.anyObject("{pos, look_at | yaw+pitch, wait_ticks (default 30, 5..200)}"), false)
                .prop("max_width", Schema.integer("Resize image width down to at most this many pixels (128..3840, default 1024)."), false)
                .prop("hide_gui", Schema.bool("Temporarily hide the HUD while taking the screenshot (default false)."), false)
                .prop("save", Schema.bool("Also save the PNG into Minecraft's screenshots directory (default false)."), false)
@@ -1610,9 +1612,32 @@ public final class BuilderTools {
       Minecraft mc = mc();
       java.util.concurrent.atomic.AtomicBoolean hudToggled = new java.util.concurrent.atomic.AtomicBoolean(false);
 
+      JsonObject cameraArg = args.has("camera") ? args.object("camera") : null;
+      java.util.concurrent.atomic.AtomicReference<FreeCamera> freeCamera = new java.util.concurrent.atomic.AtomicReference<>();
+      int waitTicks = 0;
+      if (cameraArg != null) {
+         Args camera = new Args(cameraArg);
+         Vec3 eye = point(camera, "pos");
+         float[] angles = camera.has("look_at")
+            ? FreeCamera.lookAt(eye, point(camera, "look_at"))
+            : new float[]{(float)camera.number("yaw", 0), (float)Math.max(-90, Math.min(90, camera.number("pitch", 20)))};
+         waitTicks = Math.max(5, Math.min(200, camera.integer("wait_ticks", 30)));
+         meta.add("camera_pos", Describe.vec(eye));
+         meta.addProperty("camera_yaw", Math.round(angles[0] * 10.0F) / 10.0);
+         meta.addProperty("camera_pitch", Math.round(angles[1] * 10.0F) / 10.0);
+         onClient(() -> {
+            freeCamera.set(FreeCamera.place(mc, level(), eye, angles[0], angles[1]));
+            return null;
+         });
+      }
+
+      int ticks = waitTicks;
       mc.execute(() -> {
          try {
-            if (hideGui && mc.gui != null && mc.gui.hud != null && !mc.gui.hud.isHidden()) {
+            if (freeCamera.get() != null) {
+               // Give the renderer time to draw the chunks seen from the new spot.
+               BuildQueue.scheduleAfterTicks(ticks, () -> captureAndRestoreHud(mc, hudToggled, maxWidth, save, savePathArg, future));
+            } else if (hideGui && mc.gui != null && mc.gui.hud != null && !mc.gui.hud.isHidden()) {
                mc.gui.hud.toggle();
                hudToggled.set(true);
                BuildQueue.scheduleAfterTicks(2, () -> captureAndRestoreHud(mc, hudToggled, maxWidth, save, savePathArg, future));
@@ -1627,7 +1652,7 @@ public final class BuilderTools {
 
       CapturedShot shot;
       try {
-         shot = future.get(15L, TimeUnit.SECONDS);
+         shot = future.get(25L, TimeUnit.SECONDS);
       } catch (TimeoutException e) {
          mc.execute(() -> restoreHudIfToggled(mc, hudToggled));
          throw new ToolException("Timed out waiting for Minecraft to render a screenshot.");
@@ -1635,6 +1660,12 @@ public final class BuilderTools {
          mc.execute(() -> restoreHudIfToggled(mc, hudToggled));
          Throwable cause = e.getCause() != null ? e.getCause() : e;
          throw new ToolException("Failed to capture screenshot: " + cause.getMessage());
+      } finally {
+         // The view goes back whatever happened.
+         FreeCamera used = freeCamera.get();
+         if (used != null) {
+            mc.execute(() -> used.restore(mc));
+         }
       }
 
       meta.addProperty("width", shot.width());
@@ -1661,6 +1692,15 @@ public final class BuilderTools {
       JsonObject out = new JsonObject();
       out.add("_mcp_content", content);
       return out;
+   }
+
+   private static Vec3 point(Args args, String key) {
+      JsonArray a = args.array(key);
+      if (a.size() != 3) {
+         throw new ToolException("'" + key + "' must be [x, y, z]");
+      }
+
+      return new Vec3(a.get(0).getAsDouble(), a.get(1).getAsDouble(), a.get(2).getAsDouble());
    }
 
    private static void restoreHudIfToggled(Minecraft mc, java.util.concurrent.atomic.AtomicBoolean hudToggled) {

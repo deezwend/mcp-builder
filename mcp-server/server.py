@@ -1340,6 +1340,10 @@ def t_screenshot(args):
         payload["save_path"] = str(args["save_path"])
     if args.get("include_image") is not None:
         payload["include_image"] = bool_arg(args, "include_image", True)
+    if args.get("camera"):
+        # An older mod would ignore the camera and return the player's own view as if it were it.
+        require_new_mod("camera")
+        payload["camera"] = args["camera"]
 
     res = mod_tool_raw("take_screenshot", payload, timeout=30)
     content = list(res.get("content") or [])
@@ -1461,12 +1465,12 @@ def t_build(args):
         mark_mutation()
         if args.get("walk"):
             text += ("\nwalk not checked yet: the build is still running." if "still running" in text
-                     else "\n" + walk_after_build(args))
+                     else "\n" + walk_after_build({**args, "origin": origin}))
         return f"blueprint {sx}x{sy}x{sz} ({blocks} blocks)\n{text}{fix_note}{blueprint_lint_text(bp, 8)}"
     text, done = build_tiles(bp, origin, rotation, chunk_limit, wait_seconds, extra_args=common)
     mark_mutation()
     if args.get("walk"):
-        text += "\n" + (walk_after_build(args) if done else "walk not checked yet: finish the build, then call walk.")
+        text += "\n" + (walk_after_build({**args, "origin": origin}) if done else "walk not checked yet: finish the build, then call walk.")
     return (f"blueprint {sx}x{sy}x{sz} ({blocks} blocks, chunked at {chunk_limit})\n{text}"
             f"{fix_note}{blueprint_lint_text(bp, 8)}")
 
@@ -1967,8 +1971,9 @@ TOOLS = [
     },
     {
         "name": "screenshot",
-        "description": "Capture the player's current Minecraft view as a PNG image (returns metadata + image content so you can visually inspect your build).",
+        "description": "Capture the player's view as a PNG, or with camera={pos:[x,y,z], look_at:[x,y,z]} look from any point (the player does not move): use it to compare a build with a reference photo from the same angle.",
         "inputSchema": _schema({
+            "camera": {"type": "object", "description": "{pos:[x,y,z], look_at:[x,y,z] or yaw+pitch, wait_ticks?}. mod 0.4.0+"},
             "max_width": {"type": "integer", "minimum": 128, "maximum": 3840, "default": 1024},
             "hide_gui": {"type": "boolean", "default": False, "description": "Temporarily hide the HUD while capturing."},
             "save": {"type": "boolean", "default": False, "description": "Also save into Minecraft's screenshots folder."},

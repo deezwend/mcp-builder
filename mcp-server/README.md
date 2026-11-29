@@ -52,6 +52,61 @@ Bağımlılık yok — sadece Python 3.9+ standart kütüphanesi.
 | `command` | Oyuncu olarak komut çalıştırır, chat geri bildirimini döner; yıkıcı komutlar `allow_dangerous` ister |
 | `job` | Çalışan build'in ilerlemesi; `cancel=true` iptal eder |
 
+## Mod 0.4.0 ile gelenler
+
+Aşağıdakiler oyunda **mod 0.4.0 veya yenisini** ister. Eski mod `dry_run` parametresini yok sayıp gerçekten
+inşa edeceği için sunucu bu istekleri eski moda hiç göndermez.
+
+| Tool / parametre | Ne yapar |
+|---|---|
+| `dry_run=true` (tüm inşa araçları) | Dünyaya dokunmaz; blokların son hâlini, değişecek komşuları, korunan geçiş ihlallerini ve destek sorunlarını döner |
+| `walk` | Sanal oyuncu (0,6 × 1,8, gerçek çarpışma şekilleri) başlangıçtan her hedefe yürür ve döner; engelleyen blokları söyler. İnşa araçlarına `walk={start,targets}` olarak da verilebilir |
+| `protect` | Kapı ve koridor boşluğunu korur; kapatacak inşa reddedilir. `stairs` kendi kafa boşluğunu kendisi korur |
+| `detail` | Tuzak kapısı süsleri: kepenk, denizlik, korniş, duvar kaplaması, saksı kenarı, masa yüzeyi. `facing/half/open` hesaplanır |
+| `support` | Oyunun kurallarıyla desteksiz, alt basamak üstünde boşlukta kalan ve havada duran blokları bulur |
+| `screenshot(camera=...)` | Oyuncuyu oynatmadan istenen noktadan ve açıdan görüntü alır |
+| `strict` (varsayılan açık) | Sunucu destekliyorsa çit, duvar, cam, basamak ve kapı şekilleri `strict` ile en son gönderilir; sonraki komutlar bunları bozamaz |
+
+Merdiven kuralı: her basamağın üstünde 2 boş blok ve üçüncü bloğun alttaki 0,8'i gerekir. Üçüncü bloktaki
+**üst yarım blok bile engeldir**; üste kapalı tuzak kapısı engel değildir.
+
+`walk` herhangi bir yoldan ulaşılabiliyorsa geçer. Belirli bir kapıyı sınamak için başlangıç ve hedefi o
+kapının iki yanına koyun, `margin` değerini küçük tutun.
+
+## Şekil derleyici (`mcshape/`)
+
+Gerçek bir yapıyı katı şekillerle tarif edip bloklara çevirir. Hazır bina şablonu içermez.
+
+```python
+from mcshape import Model, geometry as g, preview, client
+
+m = Model()
+m.add(g.box(0, 0, 0, 20, 8, 12) - g.box(1, 0, 1, 19, 8, 11), "sandstone")
+m.carve(g.arch(8, 12, 0, 3, 0, 1))
+m.add(g.dome((10, 8, 6), 6, thickness=1), "waxed_oxidized_cut_copper")
+m.compile()
+preview.render(m, "onizleme.png")                       # oyun gerekmez
+client.place(m.states(), (x, y, z), dry_run=True)       # dünyaya dokunmaz
+```
+
+- Malzeme: aile adı (`stone_brick`), karışım (`stone_brick:8,mossy_stone_brick:1`) veya tek blok (`terracotta`).
+- Renge en yakın aile: `python -m mcshape.materials 214 196 160`
+- Yarım bloktan ince parçalar `post`, `rail`, `pane`, `put` ile tek tek eklenir.
+- Dikey eğriler (yuvarlak kule) tam bloktan örülür; Minecraft'ta dikey yarım blok yoktur.
+- Tam örnek: `python examples/domed_pavilion.py`
+
+## Geliştirme
+
+`mcp-server/` sunucunun tek düzenlenen kopyasıdır.
+
+```powershell
+python tools/sync_server.py        # çalışan ve paylaşılan kopyalara aktar
+python tools/test_server.py        # sunucu testleri (sahte mod)
+python tools/test_shapes.py        # şekil derleyici testleri
+cd mod; ./gradlew harness          # bağlantı, geçiş, destek testleri (gerçek blok kodu, oyun açmadan)
+python tools/ingame_test.py --hall # oyun içi doğrulama, ayrı bir test dünyasında
+```
+
 ## Blueprint formatı
 
 ```json

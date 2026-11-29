@@ -84,6 +84,13 @@ check("a real build is walked afterwards, not during",
 check("an unreachable room marks the build unfinished",
       "not finished" in text and "[3, 4, 0] minecraft:oak_slab" in text, text)
 
+sent.clear()
+stored = {"format": "mcpbuilder-blueprint/1", "origin": [100, 64, 200], **{k: blueprint[k] for k in ("palette", "layers")}}
+server.load_blueprint = lambda path: stored
+server.t_build({"blueprint_file": "stored", "walk": walk})
+check("the walk uses the origin stored in the blueprint file",
+      sent[-1][0] == "check_walkability" and sent[-1][1].get("origin") == [100, 64, 200], sent[-1])
+
 names = {t["name"] for t in server.TOOLS}
 check("walk and protect are offered", {"walk", "protect"} <= names, names)
 
