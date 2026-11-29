@@ -11,6 +11,8 @@ import com.mcpbuilder.mcp.ToolException;
 import com.mcpbuilder.walk.Passage;
 import com.mcpbuilder.walk.ProtectedAreas;
 import com.mcpbuilder.world.AutoConnector;
+import com.mcpbuilder.world.Details;
+import com.mcpbuilder.world.SupportCheck;
 import com.mcpbuilder.world.WalkWorld;
 import com.mcpbuilder.world.WorldView;
 import com.mcpbuilder.world.CommandPlanner;
@@ -454,6 +456,42 @@ public final class BuilderTools {
                .prop("list", Schema.bool("Only list the undo history."), false)
                .build(),
             args -> this.undo(new Args(args))
+         )
+      );
+      tools.add(
+         new Tool(
+            "build_detail",
+            "Trapdoor decorations by purpose (facing/half/open are computed): window_shutters (from/to = the window opening, facing = outward), window_sill, cornice and apron (from/to = a run flat in the wall, facing = outward), planter_edge (from/to = the soil bed), tabletop (from/to = the table cells). Only replaces air, plants and water unless overwrite=true.",
+            Schema.object()
+               .prop("kind", Schema.enumOf("What to make.", Details.KINDS.toArray(String[]::new)), true)
+               .prop("from", Schema.xyz("One corner of the window, bed, table or wall run."), true)
+               .prop("to", Schema.xyz("Opposite corner."), true)
+               .prop("facing", Schema.enumOf("Direction the outside of the wall faces.", "north", "south", "east", "west"), false)
+               .prop("block", Schema.string("Trapdoor block id, e.g. minecraft:spruce_trapdoor."), true)
+               .prop("overwrite", Schema.bool("Also replace solid blocks (default false)."), false)
+               .prop("origin", originArg, false)
+               .prop("rotation", rotationArg, false)
+               .prop("replace_filter", filterArg, false)
+               .prop("auto_connect", connectArg, false)
+               .prop("auto_waterlog", waterlogArg, false)
+               .prop("dry_run", dryRunArg, false)
+               .prop("walk", walkArg, false)
+               .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("strict", strictArg, false)
+               .prop("max_listed", listArg, false)
+               .build(),
+            args -> this.build(args, this::detail)
+         )
+      );
+      tools.add(
+         new Tool(
+            "check_support",
+            "Check a box with the game's own rules and shapes: blocks that cannot stay (breaks), fences/walls/gates/torches hovering over lower blocks (gap) and loose floating groups.",
+            Schema.object()
+               .prop("from", Schema.xyz("First corner."), true)
+               .prop("to", Schema.xyz("Opposite corner."), true)
+               .build(),
+            args -> onClient(() -> this.checkSupport(new Args(args)))
          )
       );
       tools.add(
@@ -913,6 +951,7 @@ public final class BuilderTools {
 
          JsonObject info = plan.toJson();
          info.addProperty("strict", opt.strict);
+         addSupportIssues(info, world, plan, targets);
          List<String> violations = this.violations(level, world, plan);
          boolean ignoreProtected = args.bool("ignore_protected", false);
 
@@ -970,6 +1009,88 @@ public final class BuilderTools {
       }
 
       return planned.report();
+   }
+
+   /** Judged on the finished plan, so supports added by the same build count. */
+   private static void addSupportIssues(
+      JsonObject info, WorldView world, CommandPlanner.Plan plan, Map<BlockPos, CommandPlanner.Target> targets
+   ) {
+      if (targets.size() > 60_000) {
+         info.addProperty("support_check", "skipped for builds over 60000 blocks; use check_support on parts");
+         return;
+      }
+
+      Map<BlockPos, BlockState> overlay = new HashMap<>();
+      plan.toPlace().forEach((pos, target) -> overlay.put(pos, target.state()));
+      List<SupportCheck.Issue> issues = SupportCheck.check(world, overlay, targets.keySet(), 12);
+      if (!issues.isEmpty()) {
+         info.add("support_issues", issuesJson(issues));
+      }
+   }
+
+   private static JsonArray issuesJson(List<SupportCheck.Issue> issues) {
+      JsonArray list = new JsonArray();
+
+      for (SupportCheck.Issue issue : issues) {
+         JsonObject o = new JsonObject();
+         o.addProperty("kind", issue.kind());
+         o.add("pos", Describe.pos(issue.pos()));
+         o.addProperty("block", issue.block());
+         o.addProperty("message", issue.message());
+         list.add(o);
+      }
+
+      return list;
+   }
+
+   private JsonElement checkSupport(Args args) {
+      ClientLevel level = level();
+      BlockPos a = args.pos("from");
+      BlockPos b = args.pos("to");
+      checkVolume((long)(Math.abs(a.getX() - b.getX()) + 1) * (Math.abs(a.getY() - b.getY()) + 1) * (Math.abs(a.getZ() - b.getZ()) + 1));
+      List<BlockPos> positions = new ArrayList<>();
+      int unloaded = 0;
+
+      for (BlockPos pos : BlockPos.betweenClosed(a, b)) {
+         if (!level.hasChunkAt(pos)) {
+            unloaded++;
+         } else if (level.getFluidState(pos).isEmpty()) {
+            positions.add(pos.immutable());
+         }
+      }
+
+      List<SupportCheck.Issue> issues = SupportCheck.check(WorldView.of(level), Map.of(), positions, 30);
+      JsonObject o = new JsonObject();
+      o.add("support_issues", issuesJson(issues));
+      if (unloaded > 0) {
+         o.addProperty("unloaded_skipped", unloaded);
+      }
+
+      return o;
+   }
+
+   private Map<BlockPos, CommandPlanner.Target> detail(Args args, ClientLevel level, BuilderTools.PlanOptions extra) {
+      BuilderTools.Frame frame = this.frame(args);
+      Direction outward = null;
+      if (args.has("facing")) {
+         outward = Direction.byName(args.string("facing"));
+         if (outward == null || !outward.getAxis().isHorizontal()) {
+            throw new ToolException("'facing' must be north, south, east or west");
+         }
+
+         outward = frame.rotation().rotate(outward);
+      }
+
+      BlockState trapdoor = new BuilderTools.StateCache(level).get(args.string("block")).state();
+      Map<BlockPos, CommandPlanner.Target> targets = Details.plan(
+         args.string("kind"), frame.toWorld(args.pos("from")), frame.toWorld(args.pos("to")), outward, trapdoor
+      );
+      if (!args.bool("overwrite", false)) {
+         extra.extraFilter = BlockStateBase::canBeReplaced;
+      }
+
+      extra.label = "build_detail " + args.string("kind");
+      return targets;
    }
 
    private static void addChanges(JsonObject info, CommandPlanner.Plan plan, int limit) {

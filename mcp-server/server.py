@@ -65,6 +65,7 @@ Prefer the intent tools for tricky geometry:
 - stairs: builds complete staircases (facing, inverted-stair/solid support, railings, landing, headroom).
 - roof: builds gable, hip, pyramid, or shed roofs with overhangs, ridge slabs, gable walls, and eave trim.
 - fence: builds fences, walls, or bars with posts, caps, optional terrain-following, and properly oriented gates.
+- detail: trapdoor shutters, sills, cornices, planter edges and tabletops without choosing facing/half/open.
 
 Blocks use command syntax: minecraft:oak_stairs[facing=north,half=bottom].
 Only specify the properties you care about; auto_connect computes fence/wall/pane connections,
@@ -643,6 +644,8 @@ def summarize_job(obj: dict) -> str:
         lines.append("  errors:")
         for err in obj["errors"][:10]:
             lines.append(f"    - {err}")
+    if obj.get("support_issues"):
+        lines.append(format_issues(obj["support_issues"]))
     if obj.get("note"):
         lines.append(f"  note: {obj['note']}")
     if obj.get("hint"):
@@ -682,6 +685,14 @@ def format_walk(report: dict) -> str:
     return "\n".join(lines)
 
 
+def format_issues(issues: list) -> str:
+    if not issues:
+        return "support: no problems found"
+    lines = ["support problems ('breaks' must be fixed; 'gap'/'floating' only if unintended):"]
+    lines += [f"  {i.get('kind'):<8} {i.get('pos')} {i.get('block')}: {i.get('message')}" for i in issues]
+    return "\n".join(lines)
+
+
 def format_dry_run(report: dict) -> str:
     lines = ["DRY RUN - nothing was changed"]
     for key in ("blocks_to_change", "neighbour_updates", "commands", "strict", "already_correct",
@@ -697,6 +708,8 @@ def format_dry_run(report: dict) -> str:
         lines += ["  " + " ".join(str(part) for part in row) for row in changes]
         if report.get("changes_truncated"):
             lines.append(f"  ... {report['changes_truncated']} more (raise max_listed)")
+    if report.get("support_issues"):
+        lines.append(format_issues(report["support_issues"]))
     if report.get("walk"):
         lines.append(format_walk(report["walk"]))
     return "\n".join(lines)
@@ -1293,6 +1306,26 @@ def t_protect(args):
     if not res.get("zones"):
         lines.append("  (none)")
     return "\n".join(lines)
+
+
+def t_detail(args):
+    require_new_mod("detail")
+    for key in ("kind", "from", "to", "block"):
+        if not args.get(key):
+            raise ToolInput(f"'{key}' is required.")
+    payload = {k: args[k] for k in ("kind", "from", "to", "facing", "block", "overwrite") if args.get(k) is not None}
+    payload.update(_build_common_args(args))
+    return run_build_tool("build_detail", payload, args)
+
+
+def t_support(args):
+    require_new_mod("support")
+    settle()
+    res = mod_tool("check_support", {"from": pos_arg(args, "from"), "to": pos_arg(args, "to")}, timeout=90)
+    text = format_issues(res.get("support_issues") or [])
+    if res.get("unloaded_skipped"):
+        text += f"\n  {res['unloaded_skipped']} unloaded positions were not checked"
+    return text
 
 
 def t_screenshot(args):
@@ -2012,6 +2045,30 @@ TOOLS += [
     },
 ]
 
+TOOLS += [
+    {
+        "name": "detail",
+        "description": "Trapdoor decorations by purpose; facing/half/open are computed. window_shutters (from/to = the window opening, facing = outward), window_sill, cornice, apron (from/to = a run flat in the wall, facing = outward), planter_edge (from/to = the soil bed), tabletop (from/to = table cells).",
+        "inputSchema": _schema({
+            "kind": {"type": "string", "enum": ["window_shutters", "planter_edge", "tabletop", "cornice", "apron", "window_sill"]},
+            "from": XYZ, "to": XYZ,
+            "facing": {"type": "string", "enum": ["north", "south", "east", "west"], "description": "Direction the outside of the wall faces."},
+            "block": {"type": "string", "description": "Trapdoor id, e.g. minecraft:spruce_trapdoor."},
+            "overwrite": {"type": "boolean", "default": False},
+            "origin": XYZ, "rotation": ROT,
+            "replace_filter": {"type": "array", "items": {"type": "string"}},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+        }, ["kind", "from", "to", "block"]),
+        "handler": t_detail,
+    },
+    {
+        "name": "support",
+        "description": "Check a built box with the game's own rules and block shapes: blocks that cannot stay, fences/walls/torches hovering over bottom slabs, loose floating groups.",
+        "inputSchema": _schema({"from": XYZ, "to": XYZ}, ["from", "to"]),
+        "handler": t_support,
+    },
+]
+
 BUILD_CHECK_PROPS = {
     "dry_run": {"type": "boolean", "default": False, "description": "Change nothing; return the final block states and checks."},
     "walk": {"type": "object", "description": "{start:[x,y,z], targets:[...], allow_jump?}: checked on the plan (dry_run) or on the finished build. Coordinates use the same origin/rotation as the build."},
@@ -2020,7 +2077,7 @@ BUILD_CHECK_PROPS = {
     "max_listed": {"type": "integer", "default": 300, "description": "dry_run: how many planned blocks to list."},
 }
 for _tool in TOOLS:
-    if _tool["name"] in ("fill", "place", "stairs", "roof", "fence", "build"):
+    if _tool["name"] in ("fill", "place", "stairs", "roof", "fence", "build", "detail"):
         _tool["inputSchema"]["properties"].update(BUILD_CHECK_PROPS)
     if _tool["name"] == "stairs":
         _tool["inputSchema"]["properties"]["protect"] = {
