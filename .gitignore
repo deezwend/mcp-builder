@@ -1,0 +1,20 @@
+__pycache__/
+*.pyc
+# build outputs
+mod/build/
+mod/.gradle/
+mod/run/
+*.jar
+!mod/gradle/wrapper/gradle-wrapper.jar
+*.rar
+# generated data and previews
+*.json
+!.mcp.json.example
+!mcpbuilder-share/.mcp.json
+*.png
+*_out/
+# distribution copy (written by tools/sync_server.py)
+mcpbuilder-share/mcp-server/
+# local machine settings
+/.mcp.json
+.agents/**/__pycache__/

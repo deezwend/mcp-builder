@@ -1,0 +1,150 @@
+# mcpbuilder-hermes
+
+Minecraft "MCP Builder" modu (NeoForge 26.3) için Hermes Agent MCP köprüsü.
+
+```
+Hermes Agent  ──stdio(MCP)──▶  server.py  ──HTTP JSON-RPC──▶  127.0.0.1:25590/mcp
+                                                              (MCP Builder modu, oyun içinde)
+```
+
+## Neden köprü?
+
+Mod zaten `/mcp` üzerinde konuşuyor; Hermes'e `--url` ile doğrudan bağlanabilir. Ama o durumda:
+
+- Oyun kapalıyken MCP keşfi başarısız olur → oturumda hiç tool görünmez, oyunu açmak için Hermes'i yeniden başlatmak gerekir.
+- Modun ham çıktısı LLM için düşmanca: palette index'leri, blok başına 30+ tag, 40 KB'lık `layers`.
+- Büyük yapılar `maxBlocksPerCall` sınırına takılır; ilerleme takibi ve doğrulama elle yapılır.
+
+Bu sunucu her zaman açıktır (oyun kapalıyken de tool'lar listelenir), endpoint'i modun kendi config'inden bulur, çıktıyı kompaktlaştırır, blueprint tur-gidişini ve parçalı inşayı yönetir.
+
+## Kurulum (bu makinede yapıldı)
+
+```bash
+hermes mcp add mc \
+  --command "C:/Users/remix/AppData/Local/Programs/Python/Python313/python.exe" \
+  --args "C:/Users/remix/mcp-servers/mcpbuilder/server.py"
+```
+
+Hermes tool adları: `mcp__mc__status`, `mcp__mc__build`, ... (yeni oturum veya `/reload-mcp` gerekir).
+
+Bağımlılık yok — sadece Python 3.9+ standart kütüphanesi.
+
+## Tool'lar
+
+| Tool | Ne yapar |
+|---|---|
+| `status` | Endpoint, mod limitleri, oyuncu konumu/yönü, önerilen build origin + rotation, `/setblock`/`/fill` izinleri |
+| `scene` | Tek çağrıda brifing: oyuncu + kompakt arazi haritası (1 karakter = 1 kolon) + bakılan blok/varlık |
+| `scan` | Kutuyu okur: `brief` (sayımlar+varlıklar), `layers` (y→z→x karakter grid + legend), `map` (üstten görünüm), `cross_section_x` / `cross_section_z` (yan kesit), `json`; `save_blueprint` ile dosyaya yazar |
+| `inspect` | Tek pozisyon: tam state, property'ler, fluid, ışık, içindeki varlıklar |
+| `blocks` | `search` / `describe` / `tags`; disk cache sayesinde oyun kapalıyken de çalışır |
+| `fill` | Kutuyu tek state ile doldur: `replace`/`hollow`/`outline`/`keep` |
+| `place` | Tek tek blok yerleştir (tamir, rötuş) |
+| `stairs` | Niyet bazlı merdiven: `direction`, `steps`, `width`, alt destek (`inverted_stairs`/`solid`), korkuluk, sahanlık ve kafa boşluğu |
+| `roof` | Çatı üretici: `gable`, `hip`, `pyramid`, `shed` stilleri, saçak çıkıntısı, mahya, üçgen duvar dolgu ve saçak altı ters merdiven |
+| `fence` | Çit / duvar / demir parmaklık hattı veya çevre: köşe/ara direkler, başlıklar, arazi takibi ve otomatik hizalanmış kapılar (`gates`) |
+| `build` | Blueprint'ten inşa; `auto_fix=true` (varsayılan) ile yaygın merdiven/kapı/basamak/meşale hatalarını otomatik onarır, büyük yapıları otomatik parçalar (`resume=true`) |
+| `preview` | Oyun gerekmeden blueprint'i pusula haritası veya dikey yan kesit (`view="both"|"cross_section_x"|"cross_section_z"`) olarak çizer; `auto_fix=true` destekler |
+| `check` | Dünyadaki bir bölgeyi genişletilmiş kurallarla denetler (ters merdiven, alt-basamak üstü havada blok, yanlış çit kapısı, havada çit, kapı/yatak/ışık, karanlık iç mekân); yan kesit destekler |
+| `screenshot` | Oyun içi ekran görüntüsü alır (metadata + base64 PNG döner, kopyasını `state/last_screenshot.png` altına kaydeder) |
+| `verify` | Bölgeyi blueprint ile karşılaştırır (missing/different/extra + pozisyonlar); `fix=true` düzeltir |
+| `undo` | Son işlemleri geri alır; `list=true` geçmişi gösterir |
+| `command` | Oyuncu olarak komut çalıştırır, chat geri bildirimini döner; yıkıcı komutlar `allow_dangerous` ister |
+| `job` | Çalışan build'in ilerlemesi; `cancel=true` iptal eder |
+
+## Blueprint formatı
+
+```json
+{
+  "format": "mcpbuilder-blueprint/1",
+  "origin": [100, 64, 200],
+  "size": [3, 2, 2],
+  "palette": {"#": "minecraft:stone_bricks", "G": "minecraft:glass", ".": "minecraft:air"},
+  "layers": [
+    ["###", "GGG"],
+    ["# #", "G G"]
+  ]
+}
+```
+
+- `layers[0]` en alt y; her layer üstten bakılan bir pusula haritası: satır 0 = kuzey kenarı (satırlar güneye, +z), karakter 0 = batı kenarı (karakterler doğuya, +x). `facing=north` haritada yukarıyı gösterir.
+- `build` çıktısı ve `preview` tasarım uyarıları verir; kurallar `design.py` içinde.
+- `blocks action=describe` artık blok ailesine göre facing/half/axis açıklaması (`orientation:`) ekler.
+- Boşluk `" "` **dokunma** demektir. Hava ile temizlemek için palette'de `"."` gibi bir karaktere `minecraft:air` verin.
+- Kaydedilen blueprint'lerde boşluk yoktur; her hücre bir karaktere eşlenir.
+- `build` çağrısında `origin` zorunlu (dosyada varsa argümanı atlayabilirsiniz), `rotation` isteğe bağlı.
+
+Örnek:
+
+```json
+{
+  "palette": {"#": "minecraft:stone_bricks", "G": "minecraft:glass"},
+  "layers": [["###", "GGG"], ["# #", "G G"]],
+  "origin": [123100, 200, 123070]
+}
+```
+
+## Tipik akışlar
+
+**1. Keşfet → planla → inşa et → doğrula**
+```
+status → scene(radius=24) → blocks(action="describe", block="minecraft:oak_stairs")
+→ build(palette=..., layers=..., origin=...) → verify(blueprint_file=...) → undo(steps=N)
+```
+
+**2. Mevcut bir yapıyı kopyala**
+```
+scan(from=..., to=..., save_blueprint="kale")   # world → dosya
+build(blueprint_file="kale", origin=[yeni x,y,z], rotation="clockwise_90")
+```
+
+**3. Büyük yapı**
+`build` blok sayısı `maxBlocksPerCall`'ı (varsayılan 100.000) aşarsa y-tabanlı parçalara böler. `wait_seconds` bütçesi dolarsa "partial" döner:
+```
+job(wait_seconds=60) → build(resume=true)
+```
+Parçalı inşada her parça ayrı undo girdisi oluşturur; `build` çıktısı `undo steps=N` önerir.
+
+**4. Onarım**
+```
+verify(blueprint_file="kale", fix=true) → verify(blueprint_file="kale")
+```
+
+## Endpoint keşfi ve ayarlar
+
+Sırayla şunlara bakar:
+
+1. `MCPBUILDER_URL` (tam URL) / `MCPBUILDER_TOKEN`
+2. `MCPBUILDER_CONFIG` (toml yolu)
+3. `%APPDATA%\.minecraft\config\*mcpbuilder*.toml`
+4. `%APPDATA%\.minecraft\versions\*\config\*mcpbuilder*.toml` — en yeni mtime kazanır (bu makinede `versions/blueeser10/config/mcpbuilder-startup.toml`)
+5. Bulunamazsa `http://127.0.0.1:25590/mcp`
+
+Mod config'inden okunanlar: `bindAddress`, `port`, `authToken`, `maxBlocksPerCall`, `maxScanVolume`, `undoHistory`, `allowCommands`, `commandsPerTick`.
+
+`MCPBUILDER_MC_DIR` ile .minecraft klasörünü elle verebilirsiniz.
+
+## Dosya düzeni
+
+```
+server.py          stdio MCP sunucusu (stdlib)
+design.py          facing notları, tasarım rehberi, çizim ve lint kuralları
+cache/blocks.json  blok bilgisi cache'i (oyun kapalıyken de kullanılır)
+blueprints/        scan ile kaydedilen varsayılan blueprint klasörü
+state/             yarıda kalan parçalı build'in resume durumu
+smoke_test.py      canlı oyunla uçtan uca test (inşa + undo)
+```
+
+## Sorun giderme
+
+| Belirti | Çözüm |
+|---|---|
+| `status` OFFLINE | Oyunu aç, dünyaya gir; modun yüklü olduğundan emin ol. Config yolunu çıktıda gösterir. |
+| 401 | Mod config'inde `authToken` var; `MCPBUILDER_TOKEN` aynı değere ayarla. |
+| "The server does not let this player use /setblock" | OP yetkisi veya singleplayer'da cheats gerekli. |
+| "outside the loaded area" | Chunk yüklü değil; oyuncuyu yaklaştır veya render distance artır. |
+| `state=running` | `job(wait_seconds=...)` ile bekle; hâlâ sürüyorsa `job` tekrar. |
+| succeeded=0, "sendCommandFeedback may be off" | Sunucu geri bildirimi kapalı; `scan` ile doğrula. |
+| Build aniden "cancelled: left the world" | Oyuncu dünyadan çıktı; mod kuyruğu iptal eder. |
+| `verify` yanlış pozitif | `auto_connect` yüzünden fence/stair state'leri farklı olabilir; `verify` alt-küme eşleşmesi kullanır, yine de şüphede `scan(format="layers")`. |
+| Büyük scan yavaş/limit | `maxScanVolume` (32.768) ve 16.384 kolonluk `terrain` limiti; parçala. |

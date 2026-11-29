@@ -1,0 +1,309 @@
+package com.mcpbuilder.world;
+
+import com.google.gson.JsonObject;
+import com.mcpbuilder.mcp.ToolException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.Map.Entry;
+import java.util.function.Predicate;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BedPart;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.material.Fluids;
+
+public final class CommandPlanner {
+   private static final int MAX_FILL_VOLUME = 32768;
+   private static final int MAX_COMMAND_LENGTH = 256;
+
+   private CommandPlanner() {
+   }
+
+   public static CommandPlanner.Plan plan(Level level, Map<BlockPos, CommandPlanner.Target> wanted, CommandPlanner.Options opt) {
+      Map<BlockPos, CommandPlanner.Target> work = new LinkedHashMap<>(wanted);
+      int addedParts = 0;
+      if (opt.multipart) {
+         Map<BlockPos, CommandPlanner.Target> extra = new LinkedHashMap<>();
+
+         for (Entry<BlockPos, CommandPlanner.Target> e : work.entrySet()) {
+            BlockState state = e.getValue().state();
+            BlockPos partPos = otherPartPos(e.getKey(), state);
+            if (partPos != null && !work.containsKey(partPos)) {
+               extra.put(partPos, otherPart(e.getValue()));
+            }
+         }
+
+         addedParts = extra.size();
+         work.putAll(extra);
+      }
+
+      if (work.size() > opt.maxBlocks) {
+         throw new ToolException("Too many blocks in one call: " + work.size() + " (limit " + opt.maxBlocks + "). Split the build into several calls.");
+      }
+
+      int skippedFilter = 0;
+      int skippedUnloaded = 0;
+      int unchanged = 0;
+      Map<BlockPos, CommandPlanner.Target> filtered = new LinkedHashMap<>();
+
+      for (Entry<BlockPos, CommandPlanner.Target> e : work.entrySet()) {
+         BlockPos pos = e.getKey();
+         if (level.isInWorldBounds(pos) && level.hasChunkAt(pos)) {
+            BlockState existing = level.getBlockState(pos);
+            if (opt.replaceFilter != null && !opt.replaceFilter.test(existing)) {
+               skippedFilter++;
+            } else {
+               CommandPlanner.Target target = e.getValue();
+               if (!opt.autoConnect) {
+                  target = new CommandPlanner.Target(target.state(), null);
+               }
+
+               if (opt.autoWaterlog && target.state().hasProperty(BlockStateProperties.WATERLOGGED) && level.getFluidState(pos).isSourceOfType(Fluids.WATER)) {
+                  target = new CommandPlanner.Target((BlockState)target.state().setValue(BlockStateProperties.WATERLOGGED, true), target.explicit())
+                     .withProperty(BlockStateProperties.WATERLOGGED.getName());
+               }
+
+               filtered.put(pos, target);
+            }
+         } else {
+            skippedUnloaded++;
+         }
+      }
+
+      if (opt.autoConnect) {
+         AutoConnector.resolve(level, filtered, opt.replaceFilter == null);
+      }
+
+      Map<BlockPos, BlockState> previous = new LinkedHashMap<>();
+      Map<BlockPos, CommandPlanner.Target> toPlace = new LinkedHashMap<>();
+
+      for (Entry<BlockPos, CommandPlanner.Target> e : filtered.entrySet()) {
+         BlockPos pos = e.getKey();
+         BlockState existing = level.getBlockState(pos);
+         CommandPlanner.Target target = e.getValue();
+         if (matches(existing, target)) {
+            unchanged++;
+         } else {
+            previous.put(pos, existing);
+            toPlace.put(pos, target);
+         }
+      }
+
+      List<String> commands = toCommands(toPlace);
+      return new CommandPlanner.Plan(commands, previous, toPlace.size(), unchanged, skippedFilter, skippedUnloaded, addedParts);
+   }
+
+   public static List<String> restoreCommands(Map<BlockPos, BlockState> states) {
+      Map<BlockPos, CommandPlanner.Target> targets = new LinkedHashMap<>();
+      states.forEach((pos, state) -> targets.put(pos, new CommandPlanner.Target(state, null)));
+      return toCommands(targets);
+   }
+
+   private static boolean matches(BlockState existing, CommandPlanner.Target target) {
+      if (target.explicit() == null) {
+         return existing == target.state();
+      }
+
+      if (existing.getBlock() != target.state().getBlock()) {
+         return false;
+      }
+
+      for (Property<?> p : target.state().getProperties()) {
+         if (target.explicit().contains(p.getName()) && !existing.getValue(p).equals(target.state().getValue(p))) {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   private static List<String> toCommands(Map<BlockPos, CommandPlanner.Target> targets) {
+      Map<String, List<BlockPos>> groups = new LinkedHashMap<>();
+      Map<String, Integer> phases = new LinkedHashMap<>();
+
+      for (Entry<BlockPos, CommandPlanner.Target> e : targets.entrySet()) {
+         String s = Describe.stateString(e.getValue().state(), e.getValue().explicit());
+         groups.computeIfAbsent(s, k -> new ArrayList<>()).add(e.getKey());
+         phases.putIfAbsent(s, phase(e.getValue().state()));
+      }
+
+      List<CommandPlanner.Box> boxes = new ArrayList<>();
+
+      for (Entry<String, List<BlockPos>> g : groups.entrySet()) {
+         boxes.addAll(merge(g.getValue(), g.getKey(), phases.get(g.getKey())));
+      }
+
+      boxes.sort(Comparator.comparingInt(CommandPlanner.Box::phase).thenComparingInt(bx -> bx.phase() == 0 ? -bx.maxY() : bx.minY()));
+      List<String> commands = new ArrayList<>(boxes.size());
+
+      for (CommandPlanner.Box b : boxes) {
+         String cmd = b.minX() == b.maxX() && b.minY() == b.maxY() && b.minZ() == b.maxZ()
+            ? "setblock " + b.minX() + " " + b.minY() + " " + b.minZ() + " " + b.state()
+            : "fill " + b.minX() + " " + b.minY() + " " + b.minZ() + " " + b.maxX() + " " + b.maxY() + " " + b.maxZ() + " " + b.state();
+         if (cmd.length() > 256) {
+            throw new ToolException("Block state is too long for a command (" + cmd.length() + " chars): " + b.state());
+         }
+
+         commands.add(cmd);
+      }
+
+      return commands;
+   }
+
+   private static int phase(BlockState state) {
+      if (state.isAir()) {
+         return 0;
+      } else {
+         return state.isSolid() ? 1 : 2;
+      }
+   }
+
+   private static List<CommandPlanner.Box> merge(List<BlockPos> positions, String state, int phase) {
+      Set<Long> remaining = new HashSet<>();
+
+      for (BlockPos p : positions) {
+         remaining.add(p.asLong());
+      }
+
+      List<BlockPos> sorted = new ArrayList<>(positions);
+      sorted.sort(Comparator.<BlockPos>comparingInt(p -> p.getY()).thenComparingInt(p -> p.getZ()).thenComparingInt(p -> p.getX()));
+      List<CommandPlanner.Box> boxes = new ArrayList<>();
+
+      for (BlockPos start : sorted) {
+         if (remaining.contains(start.asLong())) {
+            int x0 = start.getX();
+            int y0 = start.getY();
+            int z0 = start.getZ();
+            int x1 = x0;
+            int y1 = y0;
+            int z1 = z0;
+
+            while (x1 - x0 + 2 <= 32768 && remaining.contains(BlockPos.asLong(x1 + 1, y0, z0))) {
+               x1++;
+            }
+
+            while ((long)(x1 - x0 + 1) * (z1 - z0 + 2) <= 32768L && rowFree(remaining, x0, x1, y0, z1 + 1)) {
+               z1++;
+            }
+
+            while ((long)(x1 - x0 + 1) * (z1 - z0 + 1) * (y1 - y0 + 2) <= 32768L && layerFree(remaining, x0, x1, z0, z1, y1 + 1)) {
+               y1++;
+            }
+
+            for (int y = y0; y <= y1; y++) {
+               for (int z = z0; z <= z1; z++) {
+                  for (int x = x0; x <= x1; x++) {
+                     remaining.remove(BlockPos.asLong(x, y, z));
+                  }
+               }
+            }
+
+            boxes.add(new CommandPlanner.Box(x0, y0, z0, x1, y1, z1, state, phase));
+         }
+      }
+
+      return boxes;
+   }
+
+   private static boolean rowFree(Set<Long> set, int x0, int x1, int y, int z) {
+      for (int x = x0; x <= x1; x++) {
+         if (!set.contains(BlockPos.asLong(x, y, z))) {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   private static boolean layerFree(Set<Long> set, int x0, int x1, int z0, int z1, int y) {
+      for (int z = z0; z <= z1; z++) {
+         if (!rowFree(set, x0, x1, y, z)) {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   private static BlockPos otherPartPos(BlockPos pos, BlockState state) {
+      if (state.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)) {
+         return state.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF) == DoubleBlockHalf.LOWER ? pos.above() : null;
+      } else if (state.hasProperty(BlockStateProperties.BED_PART)
+         && state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)
+         && state.getValue(BlockStateProperties.BED_PART) == BedPart.FOOT) {
+         Direction facing = (Direction)state.getValue(BlockStateProperties.HORIZONTAL_FACING);
+         return pos.relative(facing);
+      } else {
+         return null;
+      }
+   }
+
+   private static CommandPlanner.Target otherPart(CommandPlanner.Target lower) {
+      BlockState s = lower.state();
+      return s.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)
+         ? new CommandPlanner.Target((BlockState)s.setValue(BlockStateProperties.DOUBLE_BLOCK_HALF, DoubleBlockHalf.UPPER), lower.explicit())
+            .withProperty(BlockStateProperties.DOUBLE_BLOCK_HALF.getName())
+         : new CommandPlanner.Target((BlockState)s.setValue(BlockStateProperties.BED_PART, BedPart.HEAD), lower.explicit())
+            .withProperty(BlockStateProperties.BED_PART.getName())
+            .withProperty(BlockStateProperties.HORIZONTAL_FACING.getName());
+   }
+
+   private record Box(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, String state, int phase) {
+   }
+
+   public static final class Options {
+      public boolean autoWaterlog = true;
+      public boolean autoConnect = true;
+      public boolean multipart = true;
+      public Predicate<BlockState> replaceFilter;
+      public int maxBlocks = Integer.MAX_VALUE;
+   }
+
+   public record Plan(
+      List<String> commands, Map<BlockPos, BlockState> previous, int blocks, int unchanged, int skippedByFilter, int skippedUnloaded, int addedParts
+   ) {
+      public JsonObject toJson() {
+         JsonObject o = new JsonObject();
+         o.addProperty("blocks_to_change", this.blocks);
+         o.addProperty("commands", this.commands.size());
+         if (this.unchanged > 0) {
+            o.addProperty("already_correct", this.unchanged);
+         }
+
+         if (this.skippedByFilter > 0) {
+            o.addProperty("skipped_by_replace_filter", this.skippedByFilter);
+         }
+
+         if (this.skippedUnloaded > 0) {
+            o.addProperty("skipped_unloaded_or_out_of_world", this.skippedUnloaded);
+         }
+
+         if (this.addedParts > 0) {
+            o.addProperty("auto_added_parts", this.addedParts);
+         }
+
+         return o;
+      }
+   }
+
+   public record Target(BlockState state, Set<String> explicit) {
+      public CommandPlanner.Target withProperty(String name) {
+         if (this.explicit == null) {
+            return this;
+         }
+
+         Set<String> more = new HashSet<>(this.explicit);
+         more.add(name);
+         return new CommandPlanner.Target(this.state, more);
+      }
+   }
+}

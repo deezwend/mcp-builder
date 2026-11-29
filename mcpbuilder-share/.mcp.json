@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "mc": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["C:/YOL/DEGISIN/mcp-server/server.py"],
+      "env": {}
+    }
+  }
+}

@@ -1,0 +1,33 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.148'
+}
+
+version = '0.3.0'
+group = 'com.mcpbuilder'
+
+base {
+    archivesName = 'mcpbuilder'
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+
+neoForge {
+    version = '26.3.0.94'
+
+    runs {
+        client {
+            client()
+        }
+    }
+
+    mods {
+        mcpbuilder {
+            sourceSet sourceSets.main
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}

@@ -1,0 +1,1981 @@
+#!/usr/bin/env python3
+"""
+mcpbuilder-hermes — a stdio MCP server for the "MCP Builder" Minecraft mod.
+
+The mod (com.mcpbuilder, NeoForge 26.3) already exposes a JSON-RPC MCP endpoint
+on http://127.0.0.1:25590/mcp. This bridge exists because a raw HTTP MCP entry in
+Hermes only works while the game is running and joining a world, and because the
+mod's raw output (palette indices, 30+ tags per block) is hostile to an LLM.
+
+What this server adds on top of the mod:
+  * always-on tool surface (tools exist even when Minecraft is closed)
+  * endpoint auto-discovery from the mod's own config (port, bind, token)
+  * compact 1-char-per-block layer maps with a legend, brief summaries
+  * blueprint round-trip: scan -> file -> build (with rotation), offline-safe
+  * chunked builds for structures bigger than maxBlocksPerCall
+  * verification (state-subset matching, so auto_connect differences pass)
+  * block knowledge cache, usable while the game is closed
+  * friendly, actionable errors instead of stack traces
+
+Stdlib only: runs on any Python 3.9+ with no dependencies.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+from collections import Counter
+from pathlib import Path
+
+import design
+
+SERVER_NAME = "mcpbuilder-hermes"
+SERVER_VERSION = "1.2.0"
+PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+DEFAULT_PORT = 25590
+
+BASE_DIR = Path(__file__).resolve().parent
+CACHE_DIR = BASE_DIR / "cache"
+STATE_DIR = BASE_DIR / "state"
+BLUEPRINT_DIR = BASE_DIR / "blueprints"
+for _d in (CACHE_DIR, STATE_DIR, BLUEPRINT_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+# 1 char per block when the palette is small enough; base36 tokens otherwise.
+CHARS = ".:;#*+=%@$&~^ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz0123456789"
+AIR_IDS = {"minecraft:air", "minecraft:cave_air", "minecraft:void_air"}
+
+INSTRUCTIONS = """\
+Connected to the player's Minecraft client through the MCP Builder mod (NeoForge).
+Design every build yourself from blocks; there are no ready-made templates.
+Workflow: status -> scene (where am I, what does the ground look like) ->
+blocks (verify ids/states; describe explains what facing means for that block) ->
+preview (draws compass maps + vertical cross-sections and lists mistakes, no game needed) ->
+build / stairs / roof / fence / fill / place -> check (lints + cross-sections) -> screenshot -> verify.
+
+Prefer the intent tools for tricky geometry:
+- stairs: builds complete staircases (facing, inverted-stair/solid support, railings, landing, headroom).
+- roof: builds gable, hip, pyramid, or shed roofs with overhangs, ridge slabs, gable walls, and eave trim.
+- fence: builds fences, walls, or bars with posts, caps, optional terrain-following, and properly oriented gates.
+
+Blocks use command syntax: minecraft:oak_stairs[facing=north,half=bottom].
+Only specify the properties you care about; auto_connect computes fence/wall/pane connections,
+stair corner shapes, and fence gate in_wall flags against both planned and existing neighbours.
+
+Blueprints are top-down compass maps: layers[0] is the lowest y; in each layer
+row 0 is the NORTH edge and later rows go south (+z); character 0 is the WEST
+edge and characters go east (+x). facing=north points up the map, south down,
+east right, west left. ' ' means "leave unchanged". Design on this map and pass
+the rotation from status; it turns positions and facings toward the player
+(who stands north of the build looking south when rotation is none).
+build(auto_fix=true) automatically repairs common stair/gate/torch/slab mistakes before sending.
+
+Facing cheat sheet (more in blocks describe):
+- stairs: facing = the direction you walk UP. Staircase climbing south = a
+  diagonal of stairs[facing=south]. Roof: north slope facing=south, south slope
+  facing=north. half=top = upside-down.
+- doors / fence gates: facing = the direction you walk through (perpendicular to fence line).
+- slabs: use type=top or double under fences, doors, torches, beds, or furniture (type=bottom leaves a 0.5 gap).
+- wall torches, ladders, wall signs: facing points AWAY from the supporting wall.
+- chests, furnaces, barrels: facing = where the front looks. Beds: foot -> head.
+Only loaded chunks work.
+"""
+
+
+# --------------------------------------------------------------------------- #
+# errors
+# --------------------------------------------------------------------------- #
+class ModError(Exception):
+    """The mod answered with an error."""
+
+
+class ModUnavailable(ModError):
+    """The game is not running / endpoint unreachable."""
+
+
+# --------------------------------------------------------------------------- #
+# endpoint discovery
+# --------------------------------------------------------------------------- #
+def _candidate_minecraft_dirs():
+    env = os.environ.get("MCPBUILDER_MC_DIR")
+    if env:
+        yield Path(env)
+    home = Path.home()
+    appdata = os.environ.get("APPDATA")
+    candidates = []
+    if appdata:
+        candidates.append(Path(appdata) / ".minecraft")
+    candidates += [
+        home / "AppData" / "Roaming" / ".minecraft",
+        home / ".minecraft",
+        home / "Library" / "Application Support" / "minecraft",
+        home / ".var" / "app" / "com.mojang.Minecraft" / ".minecraft",
+    ]
+    seen = set()
+    for c in candidates:
+        key = str(c).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if c.is_dir():
+            yield c
+
+
+def _config_candidates():
+    """Yield (path, mtime) for every mcpbuilder config we can find."""
+    env = os.environ.get("MCPBUILDER_CONFIG")
+    if env and Path(env).is_file():
+        p = Path(env)
+        yield p, p.stat().st_mtime
+    for mc in _candidate_minecraft_dirs():
+        direct = list((mc / "config").glob("*mcpbuilder*.toml")) if (mc / "config").is_dir() else []
+        for p in direct:
+            yield p, p.stat().st_mtime
+        versions = mc / "versions"
+        if versions.is_dir():
+            for p in versions.glob("*/config/*mcpbuilder*.toml"):
+                try:
+                    yield p, p.stat().st_mtime
+                except OSError:
+                    continue
+
+
+def _parse_simple_toml(text: str) -> dict:
+    out = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("[") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.split(" #", 1)[0].strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            out[key] = val[1:-1]
+        elif val.lower() in ("true", "false"):
+            out[key] = val.lower() == "true"
+        else:
+            try:
+                out[key] = int(val)
+            except ValueError:
+                try:
+                    out[key] = float(val)
+                except ValueError:
+                    out[key] = val
+    return out
+
+
+_config_cache = {"key": None, "value": None}
+
+
+def load_mod_config(force: bool = False) -> dict:
+    """Newest mcpbuilder config + the endpoint derived from it."""
+    env_url = os.environ.get("MCPBUILDER_URL", "").strip()
+    env_token = os.environ.get("MCPBUILDER_TOKEN", "").strip()
+    best = None
+    for path, mtime in _config_candidates():
+        if best is None or mtime > best[1]:
+            best = (path, mtime)
+    key = (str(best[0]) if best else None, best[1] if best else None, env_url, env_token)
+    if not force and _config_cache["key"] == key:
+        return _config_cache["value"]
+
+    cfg = {
+        "config_path": str(best[0]) if best else None,
+        "bindAddress": "127.0.0.1",
+        "port": DEFAULT_PORT,
+        "authToken": "",
+        "maxBlocksPerCall": 100000,
+        "maxScanVolume": 32768,
+        "undoHistory": 30,
+        "allowCommands": True,
+        "commandsPerTick": 2,
+    }
+    if best:
+        try:
+            cfg.update(_parse_simple_toml(best[0].read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            pass
+    if env_url:
+        cfg["url"] = env_url
+    else:
+        host = str(cfg.get("bindAddress") or "127.0.0.1")
+        if host in ("0.0.0.0", "::", "[::]"):
+            host = "127.0.0.1"
+        cfg["url"] = f"http://{host}:{int(cfg.get('port') or DEFAULT_PORT)}/mcp"
+    if env_token:
+        cfg["authToken"] = env_token
+    _config_cache.update(key=key, value=cfg)
+    return cfg
+
+
+# --------------------------------------------------------------------------- #
+# JSON-RPC over HTTP to the mod
+# --------------------------------------------------------------------------- #
+_rpc_id = 0
+_rpc_lock = threading.Lock()
+
+
+def http_rpc(method: str, params: dict | None = None, timeout: float = 120.0) -> dict:
+    global _rpc_id
+    cfg = load_mod_config()
+    url = cfg["url"]
+    with _rpc_lock:
+        _rpc_id += 1
+        rid = _rpc_id
+    payload = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}",
+    }
+    token = str(cfg.get("authToken") or "")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        if exc.code == 401:
+            raise ModError(
+                "MCP Builder rejected the request (401): the mod has an authToken set "
+                f"in {cfg.get('config_path') or 'its config'}; set MCPBUILDER_TOKEN to the same value."
+            ) from exc
+        raise ModError(f"MCP Builder HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, ConnectionRefusedError) or "refused" in str(reason).lower():
+            raise ModUnavailable(
+                f"Minecraft is not reachable at {url}. Start Minecraft (NeoForge 26.3), "
+                "join a world, and make sure the mcpbuilder mod loaded. "
+                f"Config: {cfg.get('config_path') or 'not found (using default 25590)'}"
+            ) from exc
+        raise ModUnavailable(f"Cannot reach MCP Builder at {url}: {reason}") from exc
+    except TimeoutError as exc:
+        raise ModError(f"MCP Builder did not answer within {timeout:.0f}s.") from exc
+
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise ModError(f"MCP Builder returned non-JSON: {body[:300]}") from exc
+    if "error" in data:
+        err = data["error"]
+        raise ModError(f"MCP error {err.get('code')}: {err.get('message')}")
+    return data.get("result") or {}
+
+
+def mod_tool_raw(name: str, args: dict | None = None, timeout: float = 120.0) -> dict:
+    """Call a mod tool and return the raw MCP result object (supports text + image content)."""
+    result = http_rpc("tools/call", {"name": name, "arguments": args or {}}, timeout=timeout)
+    blocks = result.get("content") or []
+    if result.get("isError"):
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        raise ModError(text.strip() or f"{name} failed")
+    return result
+
+
+def mod_tool(name: str, args: dict | None = None, timeout: float = 120.0):
+    """Call a mod tool; return parsed JSON when possible, else raw text."""
+    result = mod_tool_raw(name, args, timeout=timeout)
+    blocks = result.get("content") or []
+    text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return text
+
+
+def _rotate_offset(dx: int, dy: int, dz: int, rotation: str) -> tuple[int, int, int]:
+    """Rotate a local offset identically to Minecraft's BlockPos.rotate(Rotation)."""
+    r = (rotation or "none").strip().lower()
+    if r in ("clockwise_90", "90"):
+        return (-dz, dy, dx)
+    if r in ("clockwise_180", "180"):
+        return (-dx, dy, -dz)
+    if r in ("counterclockwise_90", "270", "-90"):
+        return (dz, dy, -dx)
+    return (dx, dy, dz)
+
+
+def is_available() -> tuple[bool, str]:
+    try:
+        http_rpc("ping", {}, timeout=5)
+        return True, "ok"
+    except ModError as exc:
+        return False, str(exc)
+
+
+# --------------------------------------------------------------------------- #
+# small helpers
+# --------------------------------------------------------------------------- #
+def base36(n: int) -> str:
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    if n == 0:
+        return "0"
+    out = []
+    while n:
+        n, r = divmod(n, 36)
+        out.append(digits[r])
+    return "".join(reversed(out))
+
+
+def parse_state(state: str) -> tuple[str, dict]:
+    state = (state or "").strip()
+    if "[" not in state:
+        return state, {}
+    ident, _, rest = state.partition("[")
+    props = {}
+    for part in rest.rstrip("]").split(","):
+        if not part.strip():
+            continue
+        k, _, v = part.partition("=")
+        props[k.strip()] = v.strip()
+    return ident.strip(), props
+
+
+def state_matches(expected: str, actual: str) -> bool:
+    """Expected may omit properties; compare id + every property it names."""
+    eid, eprops = parse_state(expected)
+    aid, aprops = parse_state(actual)
+    if eid != aid:
+        return False
+    return all(aprops.get(k) == v for k, v in eprops.items())
+
+
+def is_air(state: str) -> bool:
+    return parse_state(state)[0] in AIR_IDS
+
+
+def pos_arg(args: dict, key: str, default=None):
+    value = args.get(key, default)
+    if value is None:
+        raise ToolInput(f"'{key}' is required, e.g. [123, 64, -45].")
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ToolInput(f"'{key}' must be [x, y, z].")
+    try:
+        return [int(value[0]), int(value[1]), int(value[2])]
+    except (TypeError, ValueError) as exc:
+        raise ToolInput(f"'{key}' must contain integers.") from exc
+
+
+class ToolInput(Exception):
+    """Bad arguments supplied by the caller."""
+
+
+def int_arg(args, key, default, lo=None, hi=None):
+    value = args.get(key, default)
+    if value is None:
+        value = default
+    try:
+        value = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ToolInput(f"'{key}' must be an integer.") from exc
+    if lo is not None:
+        value = max(lo, value)
+    if hi is not None:
+        value = min(hi, value)
+    return value
+
+
+def bool_arg(args, key, default=False):
+    value = args.get(key, default)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def strip_tags(obj, keep: bool):
+    if keep or not isinstance(obj, dict):
+        return obj
+    for key in ("block_tags", "fluid_tags", "entity_type_tags"):
+        obj.pop(key, None)
+    return obj
+
+
+def jdump(obj) -> str:
+    return json.dumps(obj, indent=2, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------- #
+# palette <-> characters
+# --------------------------------------------------------------------------- #
+def palette_tokens(palette: list[dict]) -> tuple[dict[int, str], dict[str, dict], int]:
+    """Return index->token, token->palette entry, token width."""
+    entries = sorted(palette, key=lambda p: p.get("index", 0))
+    width = 1 if len(entries) <= len(CHARS) else len(base36(max(0, len(entries) - 1)))
+    idx_to_tok, tok_to_entry = {}, {}
+    for n, entry in enumerate(entries):
+        idx = int(entry.get("index", n))
+        tok = CHARS[n] if width == 1 else base36(n).rjust(width, "0")
+        idx_to_tok[idx] = tok
+        tok_to_entry[tok] = entry
+    return idx_to_tok, tok_to_entry, width
+
+
+def _row_tokens(row: str) -> list[str]:
+    return row.split(" ") if row else []
+
+
+def scan_index_map(scan: dict) -> dict:
+    return {int(p.get("index", i)): p for i, p in enumerate(scan.get("palette") or [])}
+
+
+def scan_cells(scan: dict):
+    """Yield (x, y, z, state or None) for every cell in a scan."""
+    ox, oy, oz = scan["origin"]
+    sx, sy, sz = scan["size"]
+    by_index = scan_index_map(scan)
+    for y, rows in enumerate(scan.get("layers") or []):
+        for z, row in enumerate(rows):
+            for x, tok in enumerate(_row_tokens(row)):
+                if tok == "?":
+                    yield ox + x, oy + y, oz + z, None
+                else:
+                    entry = by_index.get(int(tok))
+                    yield ox + x, oy + y, oz + z, (entry or {}).get("state")
+
+
+def render_layers(scan: dict, max_chars: int = 20000) -> str:
+    ox, oy, oz = scan["origin"]
+    sx, sy, sz = scan["size"]
+    idx_to_tok, tok_to_entry, width = palette_tokens(scan.get("palette") or [])
+    lines = [
+        f"region origin={scan['origin']} size={scan['size']} (x →, rows = z, one cell per block)",
+    ]
+    used = set()
+    for y, rows in enumerate(scan.get("layers") or []):
+        lines.append(f"y={oy + y}")
+        for z, row in enumerate(rows):
+            out = []
+            for tok in _row_tokens(row):
+                if tok == "?":
+                    out.append("?" * max(1, width))
+                    used.add("?")
+                else:
+                    t = idx_to_tok.get(int(tok), "?")
+                    out.append(t)
+                    used.add(t)
+            lines.append(f"{oz + z:>7} |{''.join(out)}")
+        if sum(len(x) + 1 for x in lines) > max_chars:
+            lines.append("... truncated (call with a smaller region or format='brief')")
+            break
+    lines.append("legend:")
+    for tok, entry in tok_to_entry.items():
+        if tok in used:
+            lines.append(f"  {tok:<2} {entry.get('state')}")
+    if "?" in used:
+        lines.append("  ?  chunk not loaded")
+    return "\n".join(lines)
+
+
+def summarize_scan(scan: dict, keep_tags: bool, max_entities: int = 12) -> str:
+    palette = scan.get("palette") or []
+    counts: dict[int, int] = {}
+    unloaded = 0
+    for rows in scan.get("layers") or []:
+        for row in rows:
+            for tok in _row_tokens(row):
+                if tok == "?":
+                    unloaded += 1
+                else:
+                    counts[int(tok)] = counts.get(int(tok), 0) + 1
+    total = sum(counts.values())
+    by_index = scan_index_map(scan)
+    lines = [
+        f"region origin={scan['origin']} size={scan['size']} cells={total}"
+        + (f" unloaded={unloaded}" if unloaded else ""),
+    ]
+    top = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:12]
+    lines.append("blocks:")
+    for idx, n in top:
+        entry = by_index.get(idx, {})
+        pct = 100.0 * n / total if total else 0
+        lines.append(f"  {n:>7}  {pct:5.1f}%  {entry.get('state')}")
+    if len(counts) > len(top):
+        lines.append(f"  ... {len(counts) - len(top)} more states")
+    if keep_tags:
+        lines.append("tagged palette:")
+        for entry in palette[:20]:
+            lines.append(f"  {entry.get('state')}: {', '.join(entry.get('block_tags') or [])}")
+    entities = scan.get("entities") or []
+    if entities:
+        if max_entities <= 0:
+            lines.append(f"entities: {len(entities)} (not listed)")
+        else:
+            lines.append(f"entities ({len(entities)}):")
+            for e in entities[:max_entities]:
+                lines.append(
+                    f"  {e.get('type')} at {e.get('block_pos')}"
+                    + (f" name={e.get('name')}" if e.get("name") else "")
+                )
+            if len(entities) > max_entities:
+                lines.append(f"  ... {len(entities) - max_entities} more")
+    if scan.get("warning"):
+        lines.append(f"warning: {scan['warning']}")
+    return "\n".join(lines)
+
+
+def render_map(scan: dict) -> str:
+    """Top-down map: topmost non-air block per column."""
+    ox, oy, oz = scan["origin"]
+    sx, sy, sz = scan["size"]
+    by_index = scan_index_map(scan)
+    top: dict[tuple[int, int], tuple[int, int]] = {}
+    for y, rows in enumerate(scan.get("layers") or []):
+        for z, row in enumerate(rows):
+            for x, tok in enumerate(_row_tokens(row)):
+                if tok == "?":
+                    continue
+                entry = by_index.get(int(tok), {})
+                if is_air(entry.get("state", "")):
+                    continue
+                key = (x, z)
+                if key not in top or y > top[key][0]:
+                    top[key] = (y, int(tok))
+    present = sorted({v[1] for v in top.values()})
+    tok_by_idx = {}
+    width = 1 if len(present) <= len(CHARS) else len(base36(max(0, len(present) - 1)))
+    for n, idx in enumerate(present):
+        tok_by_idx[idx] = CHARS[n] if width == 1 else base36(n).rjust(width, "0")
+    lines = [f"top-down map of {scan['origin']} size {scan['size']} (x →, rows = z)"]
+    for z in range(sz):
+        row = []
+        for x in range(sx):
+            hit = top.get((x, z))
+            row.append("?" if hit is None else tok_by_idx.get(hit[1], "?"))
+        lines.append(f"{oz + z:>7} |{''.join(row)}")
+    lines.append("legend:")
+    seen = set()
+    for (_, _), (y, idx) in top.items():
+        if idx in seen:
+            continue
+        seen.add(idx)
+        lines.append(f"  {tok_by_idx.get(idx)}  {by_index.get(idx, {}).get('state')}  (top y={oy + y})")
+    return "\n".join(lines)
+
+
+def render_terrain(terrain: dict, show_heights: bool = False) -> str:
+    pal = {int(p.get("index", i)): p for i, p in enumerate(terrain.get("palette") or [])}
+    surface = terrain.get("surface") or []
+    top = terrain.get("top") or []
+    present = set()
+    for row in top:
+        for tok in _row_tokens(row):
+            if tok != "?":
+                present.add(int(tok))
+    present = sorted(present)
+    width = 1 if len(present) <= len(CHARS) else len(base36(max(0, len(present) - 1)))
+    tok_by_idx = {
+        idx: (CHARS[n] if width == 1 else base36(n).rjust(width, "0"))
+        for n, idx in enumerate(present)
+    }
+    (fx, fz), (tx, tz) = terrain["from"], terrain["to"]
+    heights = []
+    for row in surface:
+        for tok in _row_tokens(row):
+            if tok != "?":
+                heights.append(int(tok))
+    lines = [
+        f"terrain x {fx}..{tx}, z {fz}..{tz} (x →, rows = z)"
+        + (f" | ground y {min(heights)}..{max(heights)} avg {sum(heights) / len(heights):.1f}" if heights else ""),
+    ]
+    for zi, row in enumerate(top):
+        toks = _row_tokens(row)
+        cells = []
+        for tok in toks:
+            cells.append("?" * max(1, width) if tok == "?" else tok_by_idx[int(tok)])
+        lines.append(f"{fz + zi:>7} |{''.join(cells)}")
+    if show_heights and surface:
+        lines.append("heights:")
+        for zi, row in enumerate(surface):
+            lines.append(f"{fz + zi:>7} |{row}")
+    lines.append("legend:")
+    for idx in present:
+        lines.append(f"  {tok_by_idx[idx]}  {pal.get(idx, {}).get('state')}")
+    if "?" in "".join(top):
+        lines.append("  ?  chunk not loaded")
+    return "\n".join(lines)
+
+
+def summarize_job(obj: dict) -> str:
+    if not isinstance(obj, dict):
+        return str(obj)
+    state = obj.get("state", "?")
+    bits = [
+        f"state={state}",
+        f"job={obj.get('job_id')}",
+        f"commands {obj.get('commands_sent', 0)}/{obj.get('commands_total', obj.get('commands', 0))}",
+        f"succeeded={obj.get('succeeded', 0)}",
+        f"failed={obj.get('failed', 0)}",
+    ]
+    if obj.get("no_change"):
+        bits.append(f"no_change={obj['no_change']}")
+    if obj.get("seconds") is not None:
+        bits.append(f"{obj['seconds']}s")
+    lines = [" ".join(bits)]
+    for key in ("blocks_to_change", "commands", "already_correct",
+                "skipped_by_replace_filter", "skipped_unloaded_or_out_of_world",
+                "auto_added_parts", "undo_id"):
+        if key in obj:
+            lines.append(f"  {key}: {obj[key]}")
+    if obj.get("errors"):
+        lines.append("  errors:")
+        for err in obj["errors"][:10]:
+            lines.append(f"    - {err}")
+    if obj.get("note"):
+        lines.append(f"  note: {obj['note']}")
+    if obj.get("hint"):
+        lines.append(f"  hint: {obj['hint']}")
+    return "\n".join(lines)
+
+
+def job_finished(obj: dict) -> bool:
+    return isinstance(obj, dict) and obj.get("state") in ("done", "cancelled") and obj.get("current") is None
+
+
+def wait_job(wait_seconds: int, cancel: bool = False) -> dict:
+    args = {"wait_seconds": max(0, min(int(wait_seconds), 100))}
+    if cancel:
+        args["cancel"] = True
+    return mod_tool("build_status", args, timeout=max(30, args["wait_seconds"] + 30))
+
+
+def finish_build(initial, wait_seconds: int) -> str:
+    """initial is a build tool result; wait if still running; return text."""
+    if isinstance(initial, dict) and initial.get("state") == "running":
+        st = wait_job(wait_seconds)
+        if st.get("current") is not None:
+            return summarize_job(st["current"]) + "\n  (still running; call job to wait more)"
+        last = st.get("last_finished")
+        if last:
+            return summarize_job(last)
+        return summarize_job(st)
+    return summarize_job(initial)
+
+
+# --------------------------------------------------------------------------- #
+# block cache
+# --------------------------------------------------------------------------- #
+CACHE_FILE = CACHE_DIR / "blocks.json"
+_cache_lock = threading.Lock()
+
+
+def _cache_read() -> dict:
+    try:
+        return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _cache_write(data: dict) -> None:
+    with _cache_lock:
+        try:
+            CACHE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def cached_call(cache_key: str, tool: str, args: dict, refresh: bool = False):
+    data = _cache_read()
+    if not refresh and cache_key in data:
+        return data[cache_key], True
+    try:
+        value = mod_tool(tool, args, timeout=60)
+    except ModUnavailable:
+        if cache_key in data:
+            return data[cache_key], True
+        raise
+    data[cache_key] = value
+    _cache_write(data)
+    return value, False
+
+
+# --------------------------------------------------------------------------- #
+# blueprint helpers
+# --------------------------------------------------------------------------- #
+def blueprint_from_scan(scan: dict, name: str | None = None) -> dict:
+    idx_to_tok, tok_to_entry, width = palette_tokens(scan.get("palette") or [])
+    by_index = scan_index_map(scan)
+    palette = {}
+    used = set()
+    layers = []
+    for rows in scan.get("layers") or []:
+        out_rows = []
+        for row in rows:
+            out = []
+            for tok in _row_tokens(row):
+                if tok == "?":
+                    out.append("?")
+                    used.add("?")
+                    continue
+                idx = int(tok)
+                t = idx_to_tok.get(idx)
+                if t is None:
+                    t = CHARS[0]
+                out.append(t)
+                used.add(t)
+            out_rows.append("".join(out))
+        layers.append(out_rows)
+    for tok in used:
+        if tok == "?":
+            continue
+        entry = next((e for k, e in tok_to_entry.items() if k == tok), None)
+        if entry:
+            palette[tok] = entry.get("state")
+    return {
+        "format": "mcpbuilder-blueprint/1",
+        "name": name or "blueprint",
+        "origin": scan["origin"],
+        "size": scan["size"],
+        "palette": palette,
+        "layers": layers,
+    }
+
+
+def load_blueprint(path: str) -> dict:
+    p = Path(path)
+    names = [path] if path.endswith(".json") else [path, path + ".json"]
+    if not p.is_absolute():
+        candidates = []
+        for name in names:
+            candidates += [BLUEPRINT_DIR / name, BASE_DIR / name, Path.cwd() / name]
+        for c in candidates:
+            if c.is_file():
+                p = c
+                break
+    if not p.is_file():
+        raise ToolInput(f"Blueprint file not found: {path}")
+    try:
+        bp = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ToolInput(f"Cannot read blueprint {p}: {exc}") from exc
+    if not isinstance(bp, dict) or "palette" not in bp or "layers" not in bp:
+        raise ToolInput(f"{p} is not a blueprint (needs palette + layers).")
+    bp.setdefault("name", p.stem)
+    return bp
+
+
+def blueprint_stats(bp: dict) -> tuple[int, int, int]:
+    blocks = sum(1 for layer in bp["layers"] for row in layer for ch in row if ch != " ")
+    sy = len(bp["layers"])
+    sz = max((len(layer) for layer in bp["layers"]), default=0)
+    sx = max((len(row) for layer in bp["layers"] for row in layer), default=0)
+    return blocks, sx, sy, sz  # type: ignore[return-value]
+
+
+def tile_blueprint(bp: dict, max_cells: int):
+    """Split a blueprint into (dy, dz, sub-layers) tiles of <= max_cells non-space cells."""
+    layers = bp["layers"]
+    tiles = []
+    cur, cur_y0, cur_cells = [], 0, 0
+
+    def flush():
+        nonlocal cur, cur_y0, cur_cells
+        if cur:
+            tiles.append((cur_y0, 0, cur))
+        cur, cur_cells = [], 0
+
+    for y, layer in enumerate(layers):
+        cells = sum(1 for row in layer for ch in row if ch != " ")
+        if cells == 0:
+            if cur:
+                cur.append(layer)
+            continue
+        if cur and cur_cells + cells > max_cells:
+            flush()
+            cur_y0 = y
+        if not cur:
+            cur_y0 = y
+        if cells <= max_cells:
+            cur.append(layer)
+            cur_cells += cells
+            continue
+        # single layer too big: split its rows (z ranges)
+        rows = layer
+        z0, chunk, count = 0, [], 0
+        for z, row in enumerate(rows):
+            rc = sum(1 for ch in row if ch != " ")
+            if chunk and count + rc > max_cells:
+                tiles.append((y, z0, [chunk]))
+                z0, chunk, count = z, [], 0
+            chunk.append(row)
+            count += rc
+        if chunk:
+            tiles.append((y, z0, [chunk]))
+    flush()
+    return tiles
+
+
+def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: int, extra_args: dict | None = None):
+    """Place a blueprint in tiles; returns (summary text, done bool)."""
+    tiles = tile_blueprint(bp, max_cells)
+    ox, oy, oz = origin
+    deadline = time.time() + wait_seconds
+    total_cells = 0
+    commands = succeeded = failed = 0
+    errors = []
+    extra = {k: v for k, v in (extra_args or {}).items() if k not in ("origin", "rotation")}
+    for n, (dy, dz, layers) in enumerate(tiles):
+        rdx, rdy, rdz = _rotate_offset(0, dy, dz, rotation)
+        args = {
+            "origin": [ox + rdx, oy + rdy, oz + rdz],
+            "palette": bp["palette"],
+            "layers": layers,
+            "rotation": rotation,
+        }
+        args.update(extra)
+        remaining = max(1, int(deadline - time.time()))
+        res = mod_tool("place_blueprint", args, timeout=130)
+        if isinstance(res, dict) and res.get("state") == "running":
+            st = wait_job(min(remaining, 30))
+            if st.get("current") is not None:
+                res = st["current"]
+        if isinstance(res, dict):
+            total_cells += int(res.get("blocks_to_change") or 0)
+            commands += int(res.get("commands") or 0)
+            succeeded += int(res.get("succeeded") or 0)
+            failed += int(res.get("failed") or 0)
+            errors += (res.get("errors") or [])[:5]
+            if res.get("state") == "running":
+                state = {
+                    "blueprint": bp,
+                    "origin": origin,
+                    "rotation": rotation,
+                    "extra_args": extra,
+                    "tile": n,
+                    "done_cells": total_cells,
+                }
+                (STATE_DIR / "last_build.json").write_text(
+                    json.dumps(state, ensure_ascii=False), encoding="utf-8"
+                )
+                return (
+                    f"partial: placed {n + 1}/{len(tiles)} tiles, ~{total_cells} blocks planned, "
+                    f"commands sent {commands}, succeeded {succeeded}, failed {failed}\n"
+                    "The build is still running. Call job to wait, then build(resume=true) "
+                    "to send the remaining tiles."
+                ), False
+        if time.time() >= deadline and n + 1 < len(tiles):
+            (STATE_DIR / "last_build.json").write_text(
+                json.dumps(
+                    {"blueprint": bp, "origin": origin, "rotation": rotation, "extra_args": extra,
+                     "tile": n + 1, "done_cells": total_cells},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            return (
+                f"partial: {n + 1}/{len(tiles)} tiles sent (~{total_cells} blocks, "
+                f"{commands} commands). Time budget reached; call build(resume=true) to continue."
+            ), False
+    lines = [
+        f"built {len(tiles)} tile(s), ~{total_cells} blocks planned, {commands} commands, "
+        f"succeeded={succeeded} failed={failed}"
+    ]
+    if len(tiles) > 1:
+        lines.append(
+            f"undo entries created: {len(tiles)} (call undo with steps={len(tiles)} to revert this build)"
+        )
+    if errors:
+        lines.append("errors:")
+        lines += [f"  - {e}" for e in errors[:8]]
+    return "\n".join(lines), True
+
+
+# --------------------------------------------------------------------------- #
+# tool implementations
+# --------------------------------------------------------------------------- #
+def t_status(args):
+    cfg = load_mod_config(force=True)
+    lines = [
+        f"endpoint: {cfg['url']}",
+        f"config: {cfg.get('config_path') or 'not found (defaults)'}",
+        f"limits: maxBlocksPerCall={cfg.get('maxBlocksPerCall')} "
+        f"maxScanVolume={cfg.get('maxScanVolume')} "
+        f"commandsPerTick={cfg.get('commandsPerTick')} undoHistory={cfg.get('undoHistory')} "
+        f"allowCommands={cfg.get('allowCommands')}",
+    ]
+    try:
+        info = mod_tool("get_player_info", {}, timeout=20)
+    except ModUnavailable as exc:
+        lines.append(f"status: OFFLINE — {exc}")
+        return "\n".join(lines)
+    except ModError as exc:
+        lines.append(f"status: reachable, but not usable — {exc}")
+        return "\n".join(lines)
+    lines.append(
+        f"player: {info.get('name')} in {info.get('dimension')} at {info.get('block_pos')} "
+        f"(yaw {info.get('yaw')}, pitch {info.get('pitch')}, facing {info.get('facing')})"
+    )
+    lines.append(
+        f"build: origin {info.get('suggested_origin')} rotation={info.get('build_rotation')} "
+        f"| /setblock={info.get('can_setblock')} /fill={info.get('can_fill')} "
+        f"| multiplayer={info.get('multiplayer')} render={info.get('render_distance_chunks')} chunks "
+        f"| world y {info.get('world_min_y')}..{info.get('world_max_y')}"
+    )
+    players = info.get("visible_players") or []
+    lines.append(f"visible players: {len(players)}" + (f" ({', '.join(players[:8])}...)" if len(players) > 8 else f" ({', '.join(players)})" if players else ""))
+    lines.append(f"note: {info.get('note')}")
+    return "\n".join(lines)
+
+
+def t_scene(args):
+    radius = int_arg(args, "radius", 16, 2, 64)
+    info = mod_tool("get_player_info", {}, timeout=20)
+    px, _, pz = info["block_pos"]
+    terrain = mod_tool(
+        "get_terrain",
+        {"from": [px - radius, pz - radius], "to": [px + radius, pz + radius]},
+        timeout=40,
+    )
+    lines = [
+        f"player {info.get('name')} @ {info.get('dimension')} block_pos={info.get('block_pos')} "
+        f"facing={info.get('facing')} yaw={info.get('yaw')} pitch={info.get('pitch')}",
+        f"build origin={info.get('suggested_origin')} rotation={info.get('build_rotation')} "
+        f"setblock={info.get('can_setblock')} fill={info.get('can_fill')} multiplayer={info.get('multiplayer')}",
+        render_terrain(terrain),
+    ]
+    if bool_arg(args, "include_look", True):
+        try:
+            look = mod_tool("get_look_target", {"range": 32}, timeout=20)
+            lb = look.get("looking_at_block")
+            le = look.get("looking_at_entity")
+            if lb:
+                lines.append(
+                    f"look: block {lb.get('state')} at {lb.get('pos')} face={lb.get('face')} "
+                    f"place_against={lb.get('place_against_pos')}"
+                )
+            else:
+                lines.append("look: no block in range")
+            if le:
+                lines.append(f"look: entity {le.get('type')} at {le.get('block_pos')} distance={le.get('distance')}")
+        except ModError as exc:
+            lines.append(f"look: unavailable ({exc})")
+    lines.append("hint: scan for exact block states, build to build, verify to check.")
+    return "\n".join(lines)
+
+
+def t_scan(args):
+    settle()
+    a = pos_arg(args, "from")
+    b = pos_arg(args, "to")
+    keep = bool_arg(args, "include_tags", False)
+    cfg = load_mod_config()
+    sx, sy, sz = (abs(b[i] - a[i]) + 1 for i in range(3))
+    volume = sx * sy * sz
+    limit = int(cfg.get("maxScanVolume") or 32768)
+    if volume > limit:
+        raise ToolInput(
+            f"Region is {volume} blocks ({sx}x{sy}x{sz}); the mod limit is {limit}. "
+            "Scan smaller pieces (or raise maxScanVolume in the mod config)."
+        )
+    scan = mod_tool(
+        "scan_region",
+        {
+            "from": a,
+            "to": b,
+            "include_tags": keep,
+            "include_entities": bool_arg(args, "include_entities", True),
+        },
+        timeout=90,
+    )
+    for entry in scan.get("palette") or []:
+        strip_tags(entry, keep)
+
+    fmt = str(args.get("format") or "brief").lower()
+    save_as = args.get("save_blueprint")
+    out_parts = []
+    if save_as:
+        name = str(args.get("name") or Path(str(save_as)).stem)
+        bp = blueprint_from_scan(scan, name=name)
+        path = Path(str(save_as))
+        if not path.is_absolute():
+            path = BLUEPRINT_DIR / (str(save_as) if str(save_as).endswith(".json") else f"{save_as}.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(jdump(bp), encoding="utf-8")
+        out_parts.append(
+            f"saved blueprint: {path} ({len(bp['palette'])} palette chars, "
+            f"{len(bp['layers'])} layers, size {bp['size']})"
+        )
+        out_parts.append(summarize_scan(scan, keep))
+        return "\n".join(out_parts)
+
+    if fmt == "json":
+        if not keep:
+            scan.pop("layout", None)
+        out_parts.append(jdump(scan))
+    elif fmt == "layers":
+        out_parts.append(summarize_scan(scan, keep, max_entities=0))
+        out_parts.append(render_layers(scan, max_chars=int_arg(args, "max_chars", 20000, 2000, 60000)))
+    elif fmt == "map":
+        out_parts.append(render_map(scan))
+        out_parts.append(summarize_scan(scan, keep, max_entities=6))
+    elif fmt in ("cross_section_x", "cross_section_z"):
+        axis = "x" if fmt.endswith("_x") else "z"
+        origin = scan["origin"]
+        grid = {}
+        for x, y, z, state in scan_cells(scan):
+            if state is not None:
+                grid[(x - origin[0], y - origin[1], z - origin[2])] = state
+        slice_idx = args.get("slice_index")
+        if slice_idx is not None:
+            slice_idx = int_arg(args, "slice_index", 0)
+        out_parts.append(summarize_scan(scan, keep, max_entities=0))
+        out_parts.append(
+            design.render_cross_section(
+                grid,
+                axis=axis,
+                slice_index=slice_idx,
+                origin=tuple(origin),
+                max_chars=int_arg(args, "max_chars", 16000, 2000, 60000),
+            )
+        )
+    else:  # brief
+        out_parts.append(summarize_scan(scan, keep))
+    return "\n".join(out_parts)
+
+
+def t_inspect(args):
+    pos = pos_arg(args, "pos")
+    keep = bool_arg(args, "include_tags", False)
+    block = mod_tool("inspect_block", {"pos": pos}, timeout=30)
+    strip_tags(block, keep)
+    fluid = block.get("fluid")
+    if isinstance(fluid, dict):
+        strip_tags(fluid, keep)
+    lines = [
+        f"{block.get('state')} at {block.get('pos')}",
+        f"properties: {block.get('properties') or {}}",
+        f"light: sky={block.get('sky_light')} block={block.get('block_light')}",
+        f"fluid: {fluid if fluid else 'none'}",
+    ]
+    if keep:
+        lines.append(f"tags: {', '.join(block.get('block_tags') or [])}")
+    ents = block.get("entities") or []
+    if ents:
+        lines.append("entities: " + ", ".join(f"{e.get('type')}@{e.get('block_pos')}" for e in ents[:8]))
+    return "\n".join(lines)
+
+
+def t_blocks(args):
+    action = str(args.get("action") or "search").lower()
+    refresh = bool_arg(args, "refresh", False)
+    keep = bool_arg(args, "include_tags", False)
+    if action == "describe":
+        block = str(args.get("block") or "").strip()
+        if not block:
+            raise ToolInput("'block' is required for action=describe, e.g. minecraft:oak_stairs.")
+        value, cached = cached_call(f"describe:{block}", "describe_block_type", {"block": block}, refresh)
+        if isinstance(value, dict):
+            value.pop("block_tags" if not keep else "_", None)
+        text = jdump(value)
+        note = design.orientation_note(block if ":" in block else f"minecraft:{block}")
+        if note:
+            text += f"\norientation: {note}"
+        return f"{'[cached] ' if cached else ''}{text}"
+    if action == "tags":
+        query = str(args.get("query") or "")
+        value, cached = cached_call(f"tags:{query}", "list_block_tags", {"query": query}, refresh)
+        tags = (value or {}).get("tags") or []
+        lines = [f"[cached] {len(tags)} tags" if cached else f"{len(tags)} tags"]
+        lines += [f"  {t.get('tag')} ({t.get('blocks')} blocks)" for t in tags[: int_arg(args, 'limit', 80, 1, 500)]]
+        if len(tags) > int_arg(args, "limit", 80, 1, 500):
+            lines.append("  ...")
+        return "\n".join(lines)
+    query = str(args.get("query") or "")
+    tag = str(args.get("tag") or "")
+    limit = int_arg(args, "limit", 60, 1, 500)
+    search_args = {"limit": limit}
+    if query:
+        search_args["query"] = query
+    if tag:
+        if not tag.startswith("#"):
+            tag = "#" + tag
+        search_args["tag"] = tag
+    value, cached = cached_call(
+        f"search:{query}|{tag}|{limit}", "search_blocks", search_args, refresh,
+    )
+    if not isinstance(value, dict):
+        return str(value)
+    lines = [f"[cached] total={value.get('total')}" if cached else f"total={value.get('total')}"]
+    lines += [f"  {b}" for b in (value.get("blocks") or [])]
+    return "\n".join(lines)
+
+
+def _build_common_args(args):
+    out = {}
+    for key in ("origin", "rotation"):
+        if key in args and args[key] not in (None, ""):
+            out[key] = args[key]
+    for key in ("replace_filter", "auto_connect", "auto_waterlog"):
+        if key in args and args[key] is not None:
+            out[key] = args[key]
+    if "origin" in out:
+        out["origin"] = pos_arg(args, "origin")
+    return out
+
+
+def t_fill(args):
+    payload = {
+        "from": pos_arg(args, "from"),
+        "to": pos_arg(args, "to"),
+        "state": str(args.get("state") or ""),
+        "mode": str(args.get("mode") or "replace"),
+    }
+    if not payload["state"]:
+        raise ToolInput("'state' is required, e.g. minecraft:stone_bricks.")
+    payload.update(_build_common_args(args))
+    res = mod_tool("fill", payload, timeout=130)
+    mark_mutation()
+    return finish_build(res, int_arg(args, "wait_seconds", 45, 0, 75))
+
+
+def t_place(args):
+    blocks = args.get("blocks")
+    if not isinstance(blocks, list) or not blocks:
+        raise ToolInput("'blocks' must be a non-empty list of {pos,state} or [x,y,z,state].")
+    payload = {"blocks": blocks}
+    payload.update(_build_common_args(args))
+    res = mod_tool("place_blocks", payload, timeout=130)
+    mark_mutation()
+    return finish_build(res, int_arg(args, "wait_seconds", 45, 0, 75))
+
+
+def _forward_build_tool(mod_name: str, args: dict, required_keys: tuple[str, ...]) -> str:
+    payload = {}
+    for k, v in args.items():
+        if k in ("wait_seconds", "origin", "rotation", "replace_filter", "auto_connect", "auto_waterlog"):
+            continue
+        if v is not None:
+            payload[k] = v
+    for req in required_keys:
+        if req not in payload or payload[req] in ("", None):
+            raise ToolInput(f"'{req}' is required.")
+    payload.update(_build_common_args(args))
+    res = mod_tool(mod_name, payload, timeout=130)
+    mark_mutation()
+    return finish_build(res, int_arg(args, "wait_seconds", 45, 0, 75))
+
+
+def t_stairs(args):
+    return _forward_build_tool("build_stairs", args, ("start", "direction", "steps", "block"))
+
+
+def t_roof(args):
+    return _forward_build_tool("build_roof", args, ("from", "to", "style", "stair_block"))
+
+
+def t_fence(args):
+    if not args.get("points") and not (args.get("from") and args.get("to")):
+        raise ToolInput("Provide either 'from' + 'to' or 'points'.")
+    return _forward_build_tool("build_fence", args, ("block",))
+
+
+def t_screenshot(args):
+    payload = {}
+    if args.get("max_width") is not None:
+        payload["max_width"] = int_arg(args, "max_width", 1024, 128, 3840)
+    if args.get("hide_gui") is not None:
+        payload["hide_gui"] = bool_arg(args, "hide_gui", False)
+    if args.get("save") is not None:
+        payload["save"] = bool_arg(args, "save", False)
+    if args.get("save_path"):
+        payload["save_path"] = str(args["save_path"])
+    if args.get("include_image") is not None:
+        payload["include_image"] = bool_arg(args, "include_image", True)
+
+    res = mod_tool_raw("take_screenshot", payload, timeout=30)
+    content = list(res.get("content") or [])
+    bridge_copy = None
+    for item in content:
+        if item.get("type") == "image" and item.get("data"):
+            try:
+                out_path = STATE_DIR / "last_screenshot.png"
+                out_path.write_bytes(base64.b64decode(item["data"]))
+                bridge_copy = str(out_path)
+            except (OSError, ValueError):
+                bridge_copy = None
+            break
+
+    if bridge_copy:
+        for idx, item in enumerate(content):
+            if item.get("type") == "text":
+                try:
+                    meta = json.loads(item.get("text") or "{}")
+                    meta["bridge_copy"] = bridge_copy
+                    content[idx] = {"type": "text", "text": json.dumps(meta, ensure_ascii=False)}
+                except (json.JSONDecodeError, TypeError):
+                    content[idx] = {"type": "text", "text": f"{item.get('text', '')}\nbridge_copy: {bridge_copy}"}
+                break
+
+    return {"content": content, "isError": False}
+
+
+def t_build(args):
+    wait_seconds = int_arg(args, "wait_seconds", 45, 0, 75)
+    resume = bool_arg(args, "resume", False)
+    if resume:
+        path = STATE_DIR / "last_build.json"
+        if not path.is_file():
+            raise ToolInput("No resumable build found.")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        bp = state["blueprint"]
+        origin = state["origin"]
+        rotation = state.get("rotation", "none")
+        extra = {k: v for k, v in (state.get("extra_args") or {}).items() if k not in ("origin", "rotation")}
+        tiles = tile_blueprint(bp, int(load_mod_config().get("maxBlocksPerCall") or 100000))
+        tiles = tiles[int(state.get("tile", 0)):]
+        ox, oy, oz = origin
+        deadline = time.time() + wait_seconds
+        done = 0
+        for dy, dz, layers in tiles:
+            rdx, rdy, rdz = _rotate_offset(0, dy, dz, rotation)
+            tile_payload = {
+                "origin": [ox + rdx, oy + rdy, oz + rdz],
+                "palette": bp["palette"],
+                "layers": layers,
+                "rotation": rotation,
+            }
+            tile_payload.update(extra)
+            res = mod_tool("place_blueprint", tile_payload, timeout=130)
+            done += 1
+            if isinstance(res, dict) and res.get("state") == "running":
+                st = wait_job(min(30, max(1, int(deadline - time.time()))))
+                if st.get("current") is not None:
+                    state["tile"] = int(state.get("tile", 0)) + done
+                    (STATE_DIR / "last_build.json").write_text(jdump(state), encoding="utf-8")
+                    return f"still running after {done} tile(s); call job then build(resume=true)."
+            if time.time() >= deadline:
+                state["tile"] = int(state.get("tile", 0)) + done
+                (STATE_DIR / "last_build.json").write_text(jdump(state), encoding="utf-8")
+                return f"sent {done} more tile(s); call build(resume=true) to continue."
+        (STATE_DIR / "last_build.json").unlink(missing_ok=True)
+        mark_mutation()
+        return f"resumed build finished: {done} tile(s) sent."
+
+    bp = blueprint_from_args(args)
+    origin = pos_arg(args, "origin", bp.get("origin"))
+    if not origin:
+        raise ToolInput("'origin' is required (world position of local [0,0,0]).")
+    rotation = str(args.get("rotation") or "none")
+
+    fixes: list[str] = []
+    if bool_arg(args, "auto_fix", True):
+        try:
+            grid = design.blueprint_grid(bp["palette"], bp["layers"])
+            fixed_grid, fixes = design.auto_fix(grid)
+            if fixes:
+                bp = design.grid_to_blueprint(fixed_grid, bp)
+        except ValueError:
+            fixes = []
+
+    blocks, sx, sy, sz = blueprint_stats(bp)
+    if blocks == 0:
+        raise ToolInput("Blueprint contains no blocks (all spaces).")
+    max_cells = int(load_mod_config().get("maxBlocksPerCall") or 100000)
+    chunk_limit = int(args.get("chunk_blocks") or min(max_cells, 6000))
+    fix_note = ""
+    if fixes:
+        fix_note = f"\nauto_fix applied ({len(fixes)}):\n" + "\n".join(f"  - {f}" for f in fixes[:15])
+        if len(fixes) > 15:
+            fix_note += f"\n  ... {len(fixes) - 15} more"
+
+    common = {k: v for k, v in _build_common_args(args).items() if k not in ("origin", "rotation")}
+    if blocks <= max_cells and blocks <= chunk_limit:
+        payload = {
+            "origin": origin, "palette": bp["palette"], "layers": bp["layers"],
+            "rotation": rotation,
+        }
+        payload.update(common)
+        res = mod_tool("place_blueprint", payload, timeout=130)
+        text = finish_build(res, wait_seconds)
+        mark_mutation()
+        return f"blueprint {sx}x{sy}x{sz} ({blocks} blocks)\n{text}{fix_note}{blueprint_lint_text(bp, 8)}"
+    text, done = build_tiles(bp, origin, rotation, chunk_limit, wait_seconds, extra_args=common)
+    mark_mutation()
+    return (f"blueprint {sx}x{sy}x{sz} ({blocks} blocks, chunked at {chunk_limit})\n{text}"
+            f"{fix_note}{blueprint_lint_text(bp, 8)}")
+
+
+def blueprint_from_args(args) -> dict:
+    bp_path = args.get("blueprint_file")
+    if bp_path:
+        return load_blueprint(str(bp_path))
+    palette = args.get("palette")
+    layers = args.get("layers")
+    if not isinstance(palette, dict) or not isinstance(layers, list):
+        raise ToolInput("Provide 'blueprint_file' or both 'palette' (char->state) and 'layers'.")
+    for ch, st in palette.items():
+        if not isinstance(ch, str) or len(ch) != 1:
+            raise ToolInput(f"Palette keys must be single characters, got {ch!r}.")
+        if not isinstance(st, str):
+            raise ToolInput(f"Palette value for {ch!r} must be a block state string.")
+    for y, layer in enumerate(layers):
+        if not isinstance(layer, list) or not all(isinstance(r, str) for r in layer):
+            raise ToolInput(f"layers[{y}] must be a list of row strings.")
+        for z, row in enumerate(layer):
+            for x, ch in enumerate(row):
+                if ch != " " and ch not in palette:
+                    raise ToolInput(f"Character {ch!r} at layer {y}, row {z}, column {x} is not in the palette.")
+    return {"format": "mcpbuilder-blueprint/1", "name": "inline", "palette": palette, "layers": layers}
+
+
+def blueprint_lint_text(bp: dict, limit: int) -> str:
+    """Lint warnings for a blueprint in local coordinates, as an appendix to tool output."""
+    try:
+        problems = design.lint(design.blueprint_grid(bp["palette"], bp["layers"]), assume_air=True,
+                               max_items=limit)
+    except Exception as exc:  # noqa: BLE001 - lint must never break a build
+        return f"\n(lint skipped: {type(exc).__name__}: {exc})"
+    if not problems:
+        return ""
+    lines = ["", f"design warnings (local blueprint coords [x, y, z]; run preview for the full picture):"]
+    lines += [f"  - {p}" for p in problems]
+    return "\n".join(lines)
+
+
+def _render_view_sections(grid: dict, view: str, slice_idx: int | None, origin=(0, 0, 0),
+                          max_chars: int = 16000, palette: dict | None = None) -> list[str]:
+    out = []
+    if view in ("layers", "both"):
+        out.append(design.render(grid, origin=origin, max_chars=max_chars, palette=palette))
+    if view in ("cross_section_z", "both"):
+        budget = max_chars // 2 if view == "both" else max_chars
+        out.append(design.render_cross_section(grid, axis="z", slice_index=slice_idx, origin=origin, max_chars=budget))
+    if view in ("cross_section_x", "both"):
+        budget = max_chars // 2 if view == "both" else max_chars
+        out.append(design.render_cross_section(grid, axis="x", slice_index=slice_idx, origin=origin, max_chars=budget))
+    return out
+
+
+def t_preview(args):
+    bp = blueprint_from_args(args)
+    grid = design.blueprint_grid(bp["palette"], bp["layers"])
+    if not grid:
+        raise ToolInput("Blueprint contains no blocks (all spaces).")
+    blocks, sx, sy, sz = blueprint_stats(bp)
+    lines = [f"blueprint {sx}x{sy}x{sz} ({blocks} cells), local coords; no game needed"]
+    palette = bp["palette"]
+
+    if bool_arg(args, "auto_fix", False):
+        grid, fixes = design.auto_fix(grid)
+        if fixes:
+            lines.append(f"auto_fix applied ({len(fixes)}):")
+            lines += [f"  - {f}" for f in fixes[:20]]
+            if len(fixes) > 20:
+                lines.append(f"  ... {len(fixes) - 20} more")
+            try:
+                palette = design.grid_to_blueprint(grid, bp)["palette"]
+            except ValueError:
+                pass
+        else:
+            lines.append("auto_fix: no changes needed")
+
+    problems = design.lint(grid, assume_air=True, max_items=int_arg(args, "max_warnings", 30, 1, 100))
+    if problems:
+        lines.append(f"warnings ({len(problems)}):")
+        lines += [f"  - {p}" for p in problems]
+    else:
+        lines.append("warnings: none found (stairs, slabs, fences, gates, doors, beds, supports, lighting checked)")
+
+    view = str(args.get("view") or "layers").strip().lower()
+    if view not in ("layers", "cross_section_x", "cross_section_z", "both"):
+        raise ToolInput(f"Unknown view '{view}'. Use layers, cross_section_x, cross_section_z, or both.")
+    slice_idx = args.get("slice_index")
+    if slice_idx is not None:
+        slice_idx = int_arg(args, "slice_index", 0)
+    max_chars = int_arg(args, "max_chars", 16000, 2000, 60000)
+
+    if bool_arg(args, "render", True) or view != "layers":
+        lines.extend(_render_view_sections(grid, view, slice_idx, max_chars=max_chars, palette=palette))
+        if view == "layers" and any(k in w.lower() for w in problems for k in ("stair", "slab", "fence", "gate")):
+            lines.append("tip: run preview with view='both' or view='cross_section_z' to inspect vertical stair/slab alignment.")
+    return "\n".join(lines)
+
+
+def t_check(args):
+    settle()
+    a = pos_arg(args, "from")
+    b = pos_arg(args, "to")
+    limit = int(load_mod_config().get("maxScanVolume") or 32768)
+    volume = 1
+    for i in range(3):
+        volume *= abs(b[i] - a[i]) + 1
+    if volume > limit:
+        raise ToolInput(f"Region is {volume} blocks; the mod limit is {limit}. Check smaller pieces.")
+    scan = mod_tool("scan_region", {"from": a, "to": b, "include_tags": False, "include_entities": False},
+                    timeout=90)
+    origin = scan["origin"]
+    grid = {}
+    for x, y, z, state in scan_cells(scan):
+        if state is not None:
+            grid[(x - origin[0], y - origin[1], z - origin[2])] = state
+    problems = design.lint(grid, origin=tuple(origin), max_items=int_arg(args, "max_warnings", 30, 1, 100))
+    lines = [f"check region origin={origin} size={scan['size']} (world coords)"]
+    if problems:
+        lines.append(f"warnings ({len(problems)}):")
+        lines += [f"  - {p}" for p in problems]
+    else:
+        lines.append("no problems found (stairs, slabs, fences, gates, doors, beds, supports, lighting checked)")
+
+    view = str(args.get("view") or "layers").strip().lower()
+    if view not in ("layers", "cross_section_x", "cross_section_z", "both"):
+        raise ToolInput(f"Unknown view '{view}'. Use layers, cross_section_x, cross_section_z, or both.")
+    slice_idx = args.get("slice_index")
+    if slice_idx is not None:
+        slice_idx = int_arg(args, "slice_index", 0)
+    max_chars = int_arg(args, "max_chars", 16000, 2000, 60000)
+
+    if bool_arg(args, "render", False) or view != "layers":
+        lines.extend(_render_view_sections(grid, view, slice_idx, origin=tuple(origin), max_chars=max_chars))
+    return "\n".join(lines)
+
+
+def t_verify(args):
+    settle()
+    bp = load_blueprint(str(args["blueprint_file"])) if args.get("blueprint_file") else None
+    if bp is None:
+        raise ToolInput("'blueprint_file' is required (use scan with save_blueprint first).")
+    bp_origin = bp.get("origin")
+    from_arg = pos_arg(args, "from", bp_origin)
+    size = bp.get("size")
+    if not from_arg or not size:
+        raise ToolInput("Blueprint has no origin/size; pass from/to explicitly.")
+    to_arg = pos_arg(args, "to", [from_arg[i] + int(size[i]) - 1 for i in range(3)])
+    scan = mod_tool(
+        "scan_region",
+        {"from": from_arg, "to": to_arg, "include_tags": False, "include_entities": False},
+        timeout=90,
+    )
+    by_index = scan_index_map(scan)
+    actual = {}
+    for x, y, z, state in scan_cells(scan):
+        actual[(x, y, z)] = state
+    origin = bp_origin or from_arg
+    mismatches = []
+    missing = different = extra = unloaded = skipped = 0
+    for y, layer in enumerate(bp["layers"]):
+        for z, row in enumerate(layer):
+            for x, ch in enumerate(row):
+                if ch == " ":
+                    skipped += 1
+                    continue
+                expected = bp["palette"].get(ch)
+                if expected is None:
+                    continue
+                pos = (origin[0] + x, origin[1] + y, origin[2] + z)
+                got = actual.get(pos)
+                if got is None:
+                    unloaded += 1
+                    continue
+                if is_air(expected):
+                    if not is_air(got):
+                        extra += 1
+                        mismatches.append((pos, expected, got, "extra"))
+                    continue
+                if is_air(got):
+                    missing += 1
+                    mismatches.append((pos, expected, got, "missing"))
+                elif not state_matches(expected, got):
+                    different += 1
+                    mismatches.append((pos, expected, got, "different"))
+    checked = missing + different + extra
+    lines = [
+        f"verify {bp.get('name')} at {origin} size {size}",
+        f"mismatches: {checked} (missing={missing} different={different} extra={extra}) "
+        f"unloaded={unloaded} skipped={skipped}",
+    ]
+    for pos, exp, got, kind in mismatches[:25]:
+        lines.append(f"  {kind:<9} {list(pos)} expected={exp} actual={got}")
+    if len(mismatches) > 25:
+        lines.append(f"  ... {len(mismatches) - 25} more")
+    if checked == 0:
+        lines.append("OK: region matches the blueprint.")
+    if checked and bool_arg(args, "fix", False):
+        cfg = load_mod_config()
+        max_cells = int(cfg.get("maxBlocksPerCall") or 100000)
+        chunk = int(args.get("chunk_blocks") or min(max_cells, 4000))
+        fixes = [
+            {"pos": list(pos), "state": exp}
+            for pos, exp, got, kind in mismatches
+            if not is_air(exp) or kind == "extra"
+        ]
+        fixed = 0
+        deadline = time.time() + int_arg(args, "wait_seconds", 30, 0, 75)
+        for i in range(0, len(fixes), chunk):
+            batch = fixes[i:i + chunk]
+            res = mod_tool("place_blocks", {"blocks": batch}, timeout=130)
+            fixed += len(batch)
+            if isinstance(res, dict) and res.get("state") == "running":
+                st = wait_job(min(25, max(1, int(deadline - time.time()))))
+                if st.get("current") is not None:
+                    lines.append(f"fix: {fixed}/{len(fixes)} blocks sent, build still running (job).")
+                    break
+            if time.time() >= deadline:
+                lines.append(f"fix: {fixed}/{len(fixes)} blocks sent (time budget).")
+                break
+        else:
+            lines.append(f"fix: sent {fixed} block changes; run verify again to confirm.")
+    return "\n".join(lines)
+
+
+def t_undo(args):
+    if bool_arg(args, "list", False):
+        res = mod_tool("undo", {"list": True}, timeout=30)
+        hist = (res or {}).get("history") or []
+        lines = [f"undo history: {len(hist)} entries"]
+        for e in hist[:20]:
+            lines.append(
+                f"  undo_id={e.get('undo_id')} {e.get('label')} blocks={e.get('blocks')} "
+                f"dimension={e.get('dimension')}"
+            )
+        return "\n".join(lines)
+    res = mod_tool("undo", {"steps": int_arg(args, "steps", 1, 1, 50)}, timeout=130)
+    mark_mutation()
+    undone = (res or {}).get("undone") or []
+    lines = [f"undone: {len(undone)} operation(s)"]
+    for u in undone:
+        lines.append("  " + summarize_job(u).replace("\n", "\n  "))
+    hist = (res or {}).get("remaining_history") or []
+    lines.append(f"remaining history: {len(hist)}")
+    return "\n".join(lines)
+
+
+DANGEROUS = {"stop", "ban", "ban-ip", "pardon", "pardon-ip", "kick", "op", "deop",
+             "whitelist", "save-off", "save-all", "reload", "restart"}
+
+
+def t_command(args):
+    command = str(args.get("command") or "").strip()
+    if not command:
+        raise ToolInput("'command' is required, e.g. /time set day.")
+    head = command.lstrip("/").split()[0].lower()
+    if head in DANGEROUS and not bool_arg(args, "allow_dangerous", False):
+        raise ToolInput(
+            f"Refusing '{head}' (administrative/destructive). Pass allow_dangerous=true if you really mean it."
+        )
+    res = mod_tool("run_command", {"command": command}, timeout=30)
+    mark_mutation()
+    lines = [f"command: {res.get('command')}"]
+    feedback = res.get("chat_feedback") or []
+    lines += [f"  {line}" for line in feedback[:20]] or ["  (no chat feedback)"]
+    return "\n".join(lines)
+
+
+def t_job(args):
+    cancel = bool_arg(args, "cancel", False)
+    st = wait_job(int_arg(args, "wait_seconds", 20, 0, 100), cancel=cancel)
+    if cancel:
+        return f"cancelled {st.get('cancelled_jobs', 0)} job(s)\n{st.get('note', '')}".strip()
+    cur = st.get("current")
+    if cur:
+        return "running:\n" + summarize_job(cur) + "\n(queued: %s)" % st.get("queued_jobs", 0)
+    last = st.get("last_finished")
+    if last:
+        return "idle; last finished:\n" + summarize_job(last)
+    return "idle; no build has run yet."
+
+
+# --------------------------------------------------------------------------- #
+# tool schemas
+# --------------------------------------------------------------------------- #
+def _schema(props: dict, required: list[str] | None = None) -> dict:
+    return {"type": "object", "properties": props, "required": required or []}
+
+
+XYZ = {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3,
+       "description": "[x, y, z]"}
+XZ = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+      "description": "[x, z]"}
+ROT = {"type": "string", "enum": ["none", "clockwise_90", "clockwise_180", "counterclockwise_90"],
+       "description": "Rotation of the local frame (also rotates block states)."}
+
+TOOLS = [
+    {
+        "name": "status",
+        "description": "Connection + player + world status: endpoint, mod limits, player position/facing, suggested build origin and rotation, whether /setblock and /fill are allowed. Call this first; it also explains how to fix an offline game.",
+        "inputSchema": _schema({}),
+        "handler": t_status,
+    },
+    {
+        "name": "scene",
+        "description": "One-call briefing: player info plus a compact top-down terrain map (one character per column, legend) around the player and what they are looking at. Best first look before designing a build.",
+        "inputSchema": _schema({
+            "radius": {"type": "integer", "minimum": 2, "maximum": 64, "default": 16,
+                       "description": "Half-size of the square area around the player."},
+            "include_look": {"type": "boolean", "default": True},
+        }),
+        "handler": t_scene,
+    },
+    {
+        "name": "scan",
+        "description": "Read a box of blocks. format=brief (default) gives block counts + entities, format=layers gives an exact per-y character grid with legend, format=map gives a top-down surface map, format=cross_section_x|cross_section_z renders vertical elevation slices, format=json is raw. save_blueprint writes the region to a reusable blueprint file.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "format": {"type": "string", "enum": ["brief", "layers", "map", "cross_section_x", "cross_section_z", "json"], "default": "brief"},
+            "slice_index": {"type": "integer", "description": "Optional world or local slice coordinate for cross_section_*."},
+            "include_tags": {"type": "boolean", "default": False},
+            "include_entities": {"type": "boolean", "default": True},
+            "save_blueprint": {"type": "string", "description": "File name/path to save as a blueprint (e.g. 'castle')."},
+            "name": {"type": "string", "description": "Blueprint name when saving."},
+            "max_chars": {"type": "integer", "default": 20000},
+        }, ["from", "to"]),
+        "handler": t_scan,
+    },
+    {
+        "name": "inspect",
+        "description": "Full details for one block position: exact state + properties, fluid, light levels, entities inside, optional tags.",
+        "inputSchema": _schema({
+            "pos": XYZ,
+            "include_tags": {"type": "boolean", "default": False},
+        }, ["pos"]),
+        "handler": t_inspect,
+    },
+    {
+        "name": "blocks",
+        "description": "Block knowledge with disk cache (works while the game is closed if the block was seen before): action=search finds ids by substring/tag, action=describe lists every state property and valid value plus what facing/half/axis mean for that block (stairs, doors, trapdoors, beds, wall torches, chests ...), action=tags lists block tags.",
+        "inputSchema": _schema({
+            "action": {"type": "string", "enum": ["search", "describe", "tags"], "default": "search"},
+            "query": {"type": "string", "description": "Substring for search/tags, e.g. 'deepslate' or 'stairs'."},
+            "tag": {"type": "string", "description": "Block tag for search, e.g. '#minecraft:logs'."},
+            "block": {"type": "string", "description": "Block id for describe, e.g. minecraft:oak_stairs."},
+            "limit": {"type": "integer", "default": 60},
+            "include_tags": {"type": "boolean", "default": False},
+            "refresh": {"type": "boolean", "default": False, "description": "Bypass the cache."},
+        }),
+        "handler": t_blocks,
+    },
+    {
+        "name": "fill",
+        "description": "Fill a box (inclusive corners) with one block state. mode=replace|hollow|outline|keep. Optional local origin/rotation frame, replace_filter (e.g. [\"#minecraft:replaceable\"] to never destroy builds), auto_connect, auto_waterlog. Returns build progress; if it says running, call job.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "state": {"type": "string", "description": "Block state, e.g. minecraft:stone_bricks."},
+            "mode": {"type": "string", "enum": ["replace", "hollow", "outline", "keep"], "default": "replace"},
+            "origin": XYZ, "rotation": ROT,
+            "replace_filter": {"type": "array", "items": {"type": "string"}},
+            "auto_connect": {"type": "boolean", "default": True},
+            "auto_waterlog": {"type": "boolean", "default": True},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+        }, ["from", "to", "state"]),
+        "handler": t_fill,
+    },
+    {
+        "name": "place",
+        "description": "Place individual blocks (surgical edits, repairs). blocks is a list of {\"pos\":[x,y,z],\"state\":\"minecraft:lantern[hanging=true]\"} or [x,y,z,\"state\"]; positions are local when origin is given.",
+        "inputSchema": _schema({
+            "blocks": {"type": "array", "items": {}, "description": "Block list."},
+            "origin": XYZ, "rotation": ROT,
+            "replace_filter": {"type": "array", "items": {"type": "string"}},
+            "auto_connect": {"type": "boolean", "default": True},
+            "auto_waterlog": {"type": "boolean", "default": True},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+        }, ["blocks"]),
+        "handler": t_place,
+    },
+    {
+        "name": "stairs",
+        "description": "Build a complete staircase from intent (auto-handles stair facing, optional inverted-stair/solid underside support, side railings, top landing, and headroom clearance).",
+        "inputSchema": _schema({
+            "start": XYZ,
+            "direction": {"type": "string", "enum": ["north", "south", "east", "west"],
+                          "description": "Direction you walk UP the staircase."},
+            "steps": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Number of steps."},
+            "width": {"type": "integer", "minimum": 1, "maximum": 32, "default": 1},
+            "block": {"type": "string", "description": "Stair block id, e.g. minecraft:oak_stairs."},
+            "support": {"type": "string", "enum": ["none", "solid", "inverted_stairs"], "default": "inverted_stairs"},
+            "support_block": {"type": "string", "description": "Optional block for solid support/landing/curbs (auto-inferred if omitted)."},
+            "railing_block": {"type": "string", "description": "Optional fence/wall/pane railing block along the sides."},
+            "railing_sides": {"type": "string", "enum": ["both", "left", "right"], "default": "both"},
+            "landing": {"type": "integer", "minimum": 0, "maximum": 8, "default": 0},
+            "clear_headroom": {"type": "integer", "minimum": 0, "maximum": 6, "default": 3},
+            "origin": XYZ, "rotation": ROT,
+            "replace_filter": {"type": "array", "items": {"type": "string"}},
+            "auto_connect": {"type": "boolean", "default": True},
+            "auto_waterlog": {"type": "boolean", "default": True},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+        }, ["start", "direction", "steps", "block"]),
+        "handler": t_stairs,
+    },
+    {
+        "name": "roof",
+        "description": "Build a gable, hip, pyramid, or shed roof over a [from..to] wall footprint with overhang, pitch (normal/shallow/steep), ridge slab, optional gable infill, and eave trim.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "style": {"type": "string", "enum": ["gable", "hip", "pyramid", "shed"]},
+            "stair_block": {"type": "string", "description": "Stair block id, e.g. minecraft:dark_oak_stairs."},
+            "overhang": {"type": "integer", "minimum": 0, "maximum": 3, "default": 1},
+            "ridge_axis": {"type": "string", "enum": ["auto", "x", "z"], "default": "auto"},
+            "slope_direction": {"type": "string", "enum": ["north", "south", "east", "west"], "default": "south"},
+            "pitch": {"type": "string", "enum": ["normal", "shallow", "steep"], "default": "normal"},
+            "ridge_block": {"type": "string", "description": "Optional ridge cap block/slab (auto-inferred slab if omitted)."},
+            "gable_block": {"type": "string", "description": "Optional wall material to fill gable/shed end triangles."},
+            "eave_trim": {"type": "boolean", "default": True},
+            "origin": XYZ, "rotation": ROT,
+            "replace_filter": {"type": "array", "items": {"type": "string"}},
+            "auto_connect": {"type": "boolean", "default": True},
+            "auto_waterlog": {"type": "boolean", "default": True},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+        }, ["from", "to", "style", "stair_block"]),
+        "handler": t_roof,
+    },
+    {
+        "name": "fence",
+        "description": "Build a connected fence, wall, or iron-bar line/perimeter/polyline with optional corner/interval posts, post caps, terrain following, and automatically oriented fence gates.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "points": {"type": "array", "items": XYZ, "description": "Polyline vertices [[x,y,z],...] (alternative to from/to)."},
+            "closed": {"type": "boolean", "default": False},
+            "block": {"type": "string", "description": "Fence, wall, or bars id, e.g. minecraft:oak_fence."},
+            "height": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
+            "post_block": {"type": "string", "description": "Optional post block at corners/intervals."},
+            "post_height": {"type": "integer", "minimum": 1, "maximum": 16},
+            "post_interval": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
+            "post_cap": {"type": "string", "description": "Optional cap block (e.g. lantern or slab) on top of posts."},
+            "gates": {"type": "array", "items": {}, "description": "Gate placements: [x,z], [x,y,z], or {pos,block?,width?,open?}."},
+            "gate_block": {"type": "string", "description": "Optional default fence gate id (auto-inferred if omitted)."},
+            "follow_terrain": {"type": "boolean", "default": False},
+            "origin": XYZ, "rotation": ROT,
+            "replace_filter": {"type": "array", "items": {"type": "string"}},
+            "auto_connect": {"type": "boolean", "default": True},
+            "auto_waterlog": {"type": "boolean", "default": True},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+        }, ["block"]),
+        "handler": t_fence,
+    },
+    {
+        "name": "build",
+        "description": "Build a structure from a character blueprint or a blueprint file saved by scan. Each layer is a top-down compass map: layers[0] = lowest y, row 0 = north edge (rows go south, +z), char 0 = west edge (chars go east, +x); facing=north points up the map. ' ' = leave unchanged. Pass the rotation from status to face the player. auto_fix (default true) automatically repairs common backwards stairs, misaligned fence gates, inverted wall torches, mismatched lanterns, and bottom-slab supports before building. Automatically chunks big structures; resume=true continues.",
+        "inputSchema": _schema({
+            "palette": {"type": "object", "description": "char -> block state, e.g. {\"#\":\"minecraft:stone_bricks\"}."},
+            "layers": {"type": "array", "items": {"type": "array", "items": {"type": "string"}},
+                       "description": "Layers bottom to top; each layer is a list of row strings."},
+            "blueprint_file": {"type": "string", "description": "Load a .json blueprint saved by scan."},
+            "origin": XYZ, "rotation": ROT,
+            "auto_fix": {"type": "boolean", "default": True, "description": "Automatically repair safe orientation/slab mistakes before sending."},
+            "replace_filter": {"type": "array", "items": {"type": "string"}},
+            "auto_connect": {"type": "boolean", "default": True},
+            "auto_waterlog": {"type": "boolean", "default": True},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+            "chunk_blocks": {"type": "integer", "description": "Max blocks per chunk when chunking (default min(limit,6000))."},
+            "resume": {"type": "boolean", "default": False, "description": "Continue the last chunked build."},
+        }),
+        "handler": t_build,
+    },
+    {
+        "name": "preview",
+        "description": "Dry run for a blueprint (same palette/layers/blueprint_file as build), works without the game. Checks backwards stairs, stair headroom, misaligned fence gates, floor blocks floating on bottom slabs, doors, beds, wall torches/ladders, lanterns, and interior lighting. Supports top-down layer maps and vertical cross-sections (view='both', 'cross_section_x', 'cross_section_z') plus auto_fix=true.",
+        "inputSchema": _schema({
+            "palette": {"type": "object", "description": "char -> block state."},
+            "layers": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+            "blueprint_file": {"type": "string"},
+            "render": {"type": "boolean", "default": True, "description": "Include the visual map(s)."},
+            "view": {"type": "string", "enum": ["layers", "cross_section_x", "cross_section_z", "both"], "default": "layers"},
+            "slice_index": {"type": "integer", "description": "Optional slice coordinate for cross-section views."},
+            "auto_fix": {"type": "boolean", "default": False, "description": "Preview with automatic repairs applied."},
+            "max_chars": {"type": "integer", "default": 16000},
+            "max_warnings": {"type": "integer", "default": 30},
+        }),
+        "handler": t_preview,
+    },
+    {
+        "name": "check",
+        "description": "Lint a built region in the world (world coords): checks stairs, slabs, fence gates, floating fences/walls, doors, beds, wall/floor supports, and dark interior floors. Supports render=true and view='layers'|'cross_section_x'|'cross_section_z'|'both'.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "render": {"type": "boolean", "default": False},
+            "view": {"type": "string", "enum": ["layers", "cross_section_x", "cross_section_z", "both"], "default": "layers"},
+            "slice_index": {"type": "integer", "description": "Optional slice coordinate for cross-section views."},
+            "max_chars": {"type": "integer", "default": 16000},
+            "max_warnings": {"type": "integer", "default": 30},
+        }, ["from", "to"]),
+        "handler": t_check,
+    },
+    {
+        "name": "screenshot",
+        "description": "Capture the player's current Minecraft view as a PNG image (returns metadata + image content so you can visually inspect your build).",
+        "inputSchema": _schema({
+            "max_width": {"type": "integer", "minimum": 128, "maximum": 3840, "default": 1024},
+            "hide_gui": {"type": "boolean", "default": False, "description": "Temporarily hide the HUD while capturing."},
+            "save": {"type": "boolean", "default": False, "description": "Also save into Minecraft's screenshots folder."},
+            "save_path": {"type": "string", "description": "Optional custom PNG output path."},
+            "include_image": {"type": "boolean", "default": True},
+        }),
+        "handler": t_screenshot,
+    },
+    {
+        "name": "verify",
+        "description": "Compare a region against a blueprint and report missing/wrong/extra blocks with positions. fix=true sends the corrections. Uses state-subset matching, so blocks whose connections the server computed (fences, stairs, walls) still pass.",
+        "inputSchema": _schema({
+            "blueprint_file": {"type": "string"},
+            "from": XYZ, "to": XYZ,
+            "fix": {"type": "boolean", "default": False},
+            "wait_seconds": {"type": "integer", "default": 30, "maximum": 75},
+            "chunk_blocks": {"type": "integer", "default": 4000},
+        }, ["blueprint_file"]),
+        "handler": t_verify,
+    },
+    {
+        "name": "undo",
+        "description": "Undo the most recent build operations (block states restored; chest/sign contents are not). list=true shows the undo history.",
+        "inputSchema": _schema({
+            "steps": {"type": "integer", "default": 1, "maximum": 50},
+            "list": {"type": "boolean", "default": False},
+        }),
+        "handler": t_undo,
+    },
+    {
+        "name": "command",
+        "description": "Send a Minecraft command as the player (e.g. /time set day, /summon armor_stand, /tp) and return the chat feedback. Administrative/destructive commands are refused unless allow_dangerous=true. Prefer the build tools for blocks.",
+        "inputSchema": _schema({
+            "command": {"type": "string"},
+            "allow_dangerous": {"type": "boolean", "default": False},
+        }, ["command"]),
+        "handler": t_command,
+    },
+    {
+        "name": "job",
+        "description": "Progress of the running build (or the last finished one): commands sent/succeeded/failed, server errors. wait_seconds waits for completion; cancel=true cancels running and queued builds.",
+        "inputSchema": _schema({
+            "wait_seconds": {"type": "integer", "default": 20, "maximum": 100},
+            "cancel": {"type": "boolean", "default": False},
+        }),
+        "handler": t_job,
+    },
+]
+
+TOOL_MAP = {t["name"]: t for t in TOOLS}
+
+
+# --------------------------------------------------------------------------- #
+# MCP stdio protocol
+# --------------------------------------------------------------------------- #
+_out_lock = threading.Lock()
+_server_info = {"name": SERVER_NAME, "version": SERVER_VERSION}
+_last_mutation = 0.0
+
+
+def mark_mutation() -> None:
+    """Remember when we last changed the world (client chunk updates lag)."""
+    global _last_mutation
+    _last_mutation = time.time()
+
+
+def settle() -> None:
+    """Wait briefly so a following scan sees the server's block updates."""
+    if _last_mutation and time.time() - _last_mutation < 3.0:
+        time.sleep(0.35)
+
+
+def send(obj: dict) -> None:
+    line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    with _out_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def send_result(rid, result):
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+def send_error(rid, code, message):
+    send({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
+
+
+def tool_text(text: str, is_error: bool = False) -> dict:
+    return {"content": [{"type": "text", "text": text}], "isError": bool(is_error)}
+
+
+def handle(msg):
+    if not isinstance(msg, dict):
+        return send_error(None, -32600, "Invalid request")
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if method is None:
+        return  # response to something we never send
+    if rid is None:
+        return  # notification: initialized/cancelled/etc.
+    if method == "initialize":
+        requested = str(params.get("protocolVersion") or "")
+        version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[1]
+        return send_result(rid, {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": _server_info,
+            "instructions": INSTRUCTIONS,
+        })
+    if method == "ping":
+        return send_result(rid, {})
+    if method == "tools/list":
+        return send_result(rid, {"tools": [
+            {"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]}
+            for t in TOOLS
+        ]})
+    if method == "tools/call":
+        name = str(params.get("name") or "")
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        tool = TOOL_MAP.get(name)
+        if not tool:
+            return send_result(rid, tool_text(f"Unknown tool: {name}", True))
+        try:
+            out = tool["handler"](args)
+            if isinstance(out, dict) and "content" in out:
+                return send_result(rid, out)
+            return send_result(rid, tool_text(str(out)))
+        except (ToolInput, ModError) as exc:
+            return send_result(rid, tool_text(str(exc), True))
+        except Exception as exc:  # noqa: BLE001 - surface a readable error, not a hang
+            traceback.print_exc(file=sys.stderr)
+            return send_result(rid, tool_text(f"{type(exc).__name__}: {exc}", True))
+    if method in ("resources/list",):
+        return send_result(rid, {"resources": []})
+    if method in ("resources/templates/list",):
+        return send_result(rid, {"resourceTemplates": []})
+    if method == "prompts/list":
+        return send_result(rid, {"prompts": []})
+    if method == "logging/setLevel":
+        return send_result(rid, {})
+    return send_error(rid, -32601, f"Method not found: {method}")
+
+
+def main() -> int:
+    if "--selftest" in sys.argv:
+        print(t_status({}))
+        return 0
+    if "--list-tools" in sys.argv:
+        print(jdump([{k: t[k] for k in ("name", "description")} for t in TOOLS]))
+        return 0
+    # Windows defaults to cp1252, which crashes on arrows and other symbols in tool text.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            send_error(None, -32700, "Parse error")
+            continue
+        if isinstance(payload, list):
+            for item in payload:
+                handle(item)
+        else:
+            handle(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1457 @@
+package com.mcpbuilder.tools;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.mcpbuilder.Config;
+import com.mcpbuilder.client.BuildQueue;
+import com.mcpbuilder.mcp.McpHttpServer;
+import com.mcpbuilder.mcp.Tool;
+import com.mcpbuilder.mcp.ToolException;
+import com.mcpbuilder.world.CommandPlanner;
+import com.mcpbuilder.world.Describe;
+import com.mcpbuilder.world.Orientation;
+import com.mcpbuilder.world.UndoHistory;
+import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.Map.Entry;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
+import java.util.function.Predicate;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.commands.arguments.blocks.BlockStateParser;
+import net.minecraft.commands.arguments.blocks.BlockStateParser.BlockResult;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.BlockPos.MutableBlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.ProjectileUtil;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.HitResult.Type;
+
+public final class BuilderTools {
+   private static final int BUILD_WAIT_SECONDS = 100;
+   private static final String INSTRUCTIONS = """
+      You are connected to the player's Minecraft (NeoForge 26.3) client and can build in the world they are in,
+      including multiplayer servers (Paper/Spigot/vanilla) where the player may use /setblock and /fill.
+
+      Recommended workflow:
+      1. get_player_info: where the player is, which way they face, a suggested build origin and rotation.
+      2. get_terrain / scan_region / get_look_target: understand the ground, water and what is already there.
+      3. describe_block_type / search_blocks / list_block_tags: find valid block ids, their state
+         properties and what facing/half/axis mean for that block ("orientation"), and their tags.
+      4. Build with place_blueprint (best for detailed structures), build_stairs, build_roof, build_fence,
+         fill, draw_shape and place_blocks.
+         Builds are sent as commands at a limited rate; a big build can take a while. If a build tool
+         returns state "running", call build_status (with wait_seconds) until it is "done".
+      5. scan_region or take_screenshot to verify the result; undo if something went wrong.
+
+      Block states use command syntax: minecraft:oak_stairs[facing=north,half=bottom].
+      Only write the properties you care about: auto_connect computes fence/wall/pane connections,
+      stair corner shapes, and fence gate in_wall flags against both planned and existing neighbours
+      before emitting commands. Properties you write are kept exactly.
+      The tools handle automatically: the upper half of doors/tall plants and the head of beds
+      (place only the lower half / foot) and waterlogging when placing into water source blocks.
+      Only chunks the player has loaded (render distance) can be read or built in.
+
+      Compass frame: a blueprint layer is a top-down map. Row 0 is the NORTH edge and rows go south (+z);
+      character 0 is the WEST edge and characters go east (+x). facing=north points up the map, south down,
+      east right, west left. Design on this map; build tools accept an origin and a rotation, and the
+      build_rotation from get_player_info turns the design (positions and block states) toward the player,
+      who stands north of the build looking south when rotation is none.
+
+      Facing cheat sheet:
+      - stairs: facing = the direction you walk UP. A staircase climbing south is a diagonal of
+        stairs[facing=south]. Roof: north slope facing=south, south slope facing=north. half=top = upside-down.
+      - doors / fence gates: facing = the direction you walk when going in.
+      - wall torches, ladders, wall signs: facing points AWAY from the supporting wall.
+      - chests, furnaces, barrels: facing = where the front looks. Beds: facing = foot -> head.
+
+      Interior basics: rooms at least 5x5 inside with 3 blocks of ceiling height, a 1-2 block walkway from every
+      door, furniture against the walls, light level 8+ everywhere (a lantern or torch every ~6 blocks).
+
+      Tags: '#minecraft:logs', '#minecraft:replaceable', '#minecraft:wooden_stairs' etc. can be used
+      in search_blocks and in replace_filter (e.g. replace_filter ["#minecraft:replaceable"] to only
+      build into air, grass, flowers, snow and water and never destroy existing structures).
+      """;
+   private final UndoHistory undo = new UndoHistory(Config.UNDO_HISTORY::getAsInt);
+
+   private BuilderTools() {
+   }
+
+   public static McpHttpServer.Toolset create() {
+      return new BuilderTools().toolset();
+   }
+
+   private McpHttpServer.Toolset toolset() {
+      List<Tool> tools = new ArrayList<>();
+      JsonObject originArg = Schema.xyz("World position that local [0,0,0] maps to. Omit to use absolute world coordinates.");
+      JsonObject rotationArg = Schema.enumOf(
+         "Rotation of the local frame around origin (also rotates block states). Use the value from get_player_info to build facing the player.",
+         "none",
+         "clockwise_90",
+         "clockwise_180",
+         "counterclockwise_90"
+      );
+      JsonObject filterArg = Schema.stringArray(
+         "Only replace existing blocks matching any of these block ids or #tags, e.g. [\"#minecraft:replaceable\"]. Omit to replace anything."
+      );
+      JsonObject connectArg = Schema.bool(
+         "Let the server compute fence/wall/pane/stair shapes from neighbours (default true). false sends every property exactly."
+      );
+      JsonObject waterlogArg = Schema.bool("Waterlog waterloggable blocks placed into water source blocks (default true).");
+      tools.add(
+         new Tool(
+            "get_player_info",
+            "Position, dimension, view direction and facing of the player (or another visible player), plus a suggested origin in front of them and the rotation to build facing them. Also tells whether /setblock and /fill are allowed.",
+            Schema.object().prop("player", Schema.string("Another visible player's name. Defaults to you."), false).build(),
+            args -> onClient(() -> this.playerInfo(new Args(args)))
+         )
+      );
+      tools.add(
+         new Tool(
+            "get_look_target",
+            "What the player is looking at, like the F3 debug screen: looking_at_block (pos, face, block state, block tags), looking_at_fluid (fluid state, fluid tags) and looking_at_entity.",
+            Schema.object().prop("range", Schema.number("Max distance in blocks (default 32, max 256)."), false).build(),
+            args -> onClient(() -> this.lookTarget(new Args(args)))
+         )
+      );
+      tools.add(
+         new Tool(
+            "inspect_block",
+            "Full information about one position: block state, block tags, fluid state, fluid tags, entities inside that block and light levels.",
+            Schema.object().prop("pos", Schema.xyz("World position."), true).build(),
+            args -> onClient(() -> this.inspectBlock(new Args(args)))
+         )
+      );
+      tools.add(
+         new Tool(
+            "scan_region",
+            "Read all blocks in a box (inclusive corners). Returns a palette (block state, block tags, fluid state/tags per entry) and layers[y][z] = space separated palette indices along +x ('?' = chunk not loaded). Also lists entities in the box.",
+            Schema.object()
+               .prop("from", Schema.xyz("First corner (world coords)."), true)
+               .prop("to", Schema.xyz("Opposite corner (world coords)."), true)
+               .prop("include_tags", Schema.bool("Include block/fluid tags in the palette (default true)."), false)
+               .prop("include_entities", Schema.bool("List entities in the box (default true)."), false)
+               .build(),
+            args -> onClient(() -> this.scanRegion(new Args(args)))
+         )
+      );
+      tools.add(
+         new Tool(
+            "get_terrain",
+            "Heightmap of an x/z area: surface[z] rows of the y of the top solid or liquid block (ignoring leaves, grass, flowers) and top[z] rows of palette indices of that block ('?' = not loaded). Use it to plan foundations.",
+            Schema.object().prop("from", Schema.xz("First corner [x, z]."), true).prop("to", Schema.xz("Opposite corner [x, z]."), true).build(),
+            args -> onClient(() -> this.terrain(new Args(args)))
+         )
+      );
+      tools.add(
+         new Tool(
+            "describe_block_type",
+            "Everything about a block id: default state, every state property with all valid values, block tags, whether it is waterloggable, two-part or has a block entity.",
+            Schema.object().prop("block", Schema.string("Block id, e.g. minecraft:spruce_door."), true).build(),
+            args -> onClient(() -> this.describeBlockType(new Args(args)))
+         )
+      );
+      tools.add(
+         new Tool(
+            "search_blocks",
+            "Find block ids by name substring and/or block tag.",
+            Schema.object()
+               .prop("query", Schema.string("Substring of the id, e.g. 'deepslate' or 'stairs'."), false)
+               .prop("tag", Schema.string("Block tag, e.g. #minecraft:logs."), false)
+               .prop("limit", Schema.integer("Max results (default 100)."), false)
+               .build(),
+            args -> onClient(() -> this.searchBlocks(new Args(args)))
+         )
+      );
+      tools.add(
+         new Tool(
+            "list_block_tags",
+            "List block tags (optionally filtered by substring) with how many blocks each contains.",
+            Schema.object().prop("query", Schema.string("Substring filter, e.g. 'stairs' or 'mineable'."), false).build(),
+            args -> onClient(() -> this.listBlockTags(new Args(args)))
+         )
+      );
+      tools.add(
+         new Tool(
+            "place_blocks",
+            "Place individual block states. blocks is a list of {\"pos\":[x,y,z],\"state\":\"minecraft:lantern[hanging=true]\"} or compact [x,y,z,\"state\"] entries, in local coordinates when origin is given.",
+            Schema.object()
+               .prop("blocks", Schema.array("Blocks to place.", new JsonObject()), true)
+               .prop("origin", originArg, false)
+               .prop("rotation", rotationArg, false)
+               .prop("replace_filter", filterArg, false)
+               .prop("auto_connect", connectArg, false)
+               .prop("auto_waterlog", waterlogArg, false)
+               .build(),
+            args -> this.build(args, this::placeBlocks)
+         )
+      );
+      tools.add(
+         new Tool(
+            "fill",
+            "Fill a box (inclusive corners) with one block state. mode: replace (whole box), hollow (shell, interior becomes air), outline (shell only, interior untouched), keep (only into replaceable blocks like air/grass/water).",
+            Schema.object()
+               .prop("from", Schema.xyz("First corner."), true)
+               .prop("to", Schema.xyz("Opposite corner."), true)
+               .prop("state", Schema.string("Block state, e.g. minecraft:stone_bricks."), true)
+               .prop("mode", Schema.enumOf("Fill mode (default replace).", "replace", "hollow", "outline", "keep"), false)
+               .prop("origin", originArg, false)
+               .prop("rotation", rotationArg, false)
+               .prop("replace_filter", filterArg, false)
+               .prop("auto_connect", connectArg, false)
+               .prop("auto_waterlog", waterlogArg, false)
+               .build(),
+            args -> this.build(args, this::fill)
+         )
+      );
+      tools.add(
+         new Tool(
+            "draw_shape",
+            "Draw a sphere, dome (upper half sphere), cylinder or line in world coordinates. hollow=true leaves only a 1 block thick shell (cylinder: walls only).",
+            Schema.object()
+               .prop("shape", Schema.enumOf("Shape type.", "sphere", "dome", "cylinder", "line"), true)
+               .prop("state", Schema.string("Block state."), true)
+               .prop("center", Schema.xyz("Center (sphere/dome) or base center (cylinder)."), false)
+               .prop("radius", Schema.number("Radius for sphere/dome/cylinder."), false)
+               .prop("height", Schema.integer("Cylinder height along its axis."), false)
+               .prop("axis", Schema.enumOf("Cylinder axis (default y).", "x", "y", "z"), false)
+               .prop("from", Schema.xyz("Line start."), false)
+               .prop("to", Schema.xyz("Line end."), false)
+               .prop("hollow", Schema.bool("Only the shell (default false)."), false)
+               .prop("replace_filter", filterArg, false)
+               .prop("auto_connect", connectArg, false)
+               .prop("auto_waterlog", waterlogArg, false)
+               .build(),
+            args -> this.build(args, this::drawShape)
+         )
+      );
+      tools.add(
+         new Tool(
+            "place_blueprint",
+            "Build a structure from character layers. Each layer is a top-down compass map: layers[0] is the lowest y, row 0 is the north edge (rows go south, +z), character 0 is the west edge (characters go east, +x); facing=north points up the map. palette maps single characters to block states. A space ' ' always means 'leave unchanged'. Map e.g. '.' to minecraft:air to clear. Put doors only in their bottom layer.",
+            Schema.object()
+               .prop("origin", Schema.xyz("World position of local [0,0,0] (first character of the first row of the lowest layer)."), true)
+               .prop(
+                  "palette",
+                  Schema.anyObject("Character -> block state, e.g. {\"#\":\"minecraft:stone_bricks\",\"D\":\"minecraft:oak_door[facing=north]\"}."),
+                  true
+               )
+               .prop("layers", Schema.array("Layers bottom to top; each is an array of row strings.", Schema.stringArray("Rows of one layer.")), true)
+               .prop("rotation", rotationArg, false)
+               .prop("replace_filter", filterArg, false)
+               .prop("auto_connect", connectArg, false)
+               .prop("auto_waterlog", waterlogArg, false)
+               .build(),
+            args -> this.build(args, this::placeBlueprint)
+         )
+      );
+      tools.add(
+         new Tool(
+            "build_stairs",
+            "Build a complete staircase (steps, optional inverted-stair or solid underside support, railings, landing, and headroom clearance) from high-level intent.",
+            Schema.object()
+               .prop("start", Schema.xyz("Bottom step position (local if origin is given)."), true)
+               .prop("direction", Schema.enumOf("Direction you walk UP the staircase.", "north", "south", "east", "west"), true)
+               .prop("steps", Schema.integer("Number of steps (1..64)."), true)
+               .prop("width", Schema.integer("Staircase width extending clockwise from direction (1..32, default 1)."), false)
+               .prop("block", Schema.string("Stair block id, e.g. minecraft:oak_stairs."), true)
+               .prop("support", Schema.enumOf("Underside support (default inverted_stairs).", "none", "solid", "inverted_stairs"), false)
+               .prop("support_block", Schema.string("Block used for solid support, curbs, and landing (auto-inferred if omitted)."), false)
+               .prop("railing_block", Schema.string("Optional fence/wall/pane railing block along the sides."), false)
+               .prop("railing_sides", Schema.enumOf("Which sides get railings (default both).", "both", "left", "right"), false)
+               .prop("landing", Schema.integer("Flat landing length at the top in blocks (0..8, default 0)."), false)
+               .prop("clear_headroom", Schema.integer("Air blocks to clear above each step (0..6, default 3)."), false)
+               .prop("origin", originArg, false)
+               .prop("rotation", rotationArg, false)
+               .prop("replace_filter", filterArg, false)
+               .prop("auto_connect", connectArg, false)
+               .prop("auto_waterlog", waterlogArg, false)
+               .build(),
+            args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildStairs(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
+         )
+      );
+      tools.add(
+         new Tool(
+            "build_roof",
+            "Build a gable, hip, pyramid, or shed roof over a [from..to] wall footprint with overhang, pitch, ridge, optional gable infill, and eave trim.",
+            Schema.object()
+               .prop("from", Schema.xyz("First corner of wall top footprint (y is roof base height)."), true)
+               .prop("to", Schema.xyz("Opposite corner of wall top footprint."), true)
+               .prop("style", Schema.enumOf("Roof geometry style.", "gable", "hip", "pyramid", "shed"), true)
+               .prop("stair_block", Schema.string("Stair block id, e.g. minecraft:dark_oak_stairs."), true)
+               .prop("overhang", Schema.integer("Overhang past walls in blocks (0..3, default 1)."), false)
+               .prop("ridge_axis", Schema.enumOf("Gable ridge axis (default auto = longer dimension).", "auto", "x", "z"), false)
+               .prop("slope_direction", Schema.enumOf("Climb direction for shed roofs (default south).", "north", "south", "east", "west"), false)
+               .prop("pitch", Schema.enumOf("Roof slope pitch (default normal = 1:1 stairs).", "normal", "shallow", "steep"), false)
+               .prop("ridge_block", Schema.string("Block/slab for ridge peak (auto-inferred slab if omitted)."), false)
+               .prop("gable_block", Schema.string("Optional block to fill triangular gable/shed side walls."), false)
+               .prop("eave_trim", Schema.bool("Add upside-down stair soffit trim under gable overhangs (default true)."), false)
+               .prop("origin", originArg, false)
+               .prop("rotation", rotationArg, false)
+               .prop("replace_filter", filterArg, false)
+               .prop("auto_connect", connectArg, false)
+               .prop("auto_waterlog", waterlogArg, false)
+               .build(),
+            args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildRoof(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
+         )
+      );
+      tools.add(
+         new Tool(
+            "build_fence",
+            "Build a connected fence, wall, or iron-bar line/perimeter with posts, caps, terrain-following, and automatically oriented fence gates.",
+            Schema.object()
+               .prop("from", Schema.xyz("Start corner (line if aligned on x or z, else rectangle perimeter)."), false)
+               .prop("to", Schema.xyz("Opposite corner."), false)
+               .prop("points", Schema.array("Polyline vertices [[x,y,z], ...] (alternative to from/to).", Schema.xyz("Vertex [x,y,z].")), false)
+               .prop("closed", Schema.bool("Close polyline back to start (default false)."), false)
+               .prop("block", Schema.string("Fence, wall, or bars block id, e.g. minecraft:oak_fence."), true)
+               .prop("height", Schema.integer("Fence/wall height in blocks (1..16, default 1)."), false)
+               .prop("post_block", Schema.string("Optional corner/interval post block, e.g. minecraft:stripped_oak_log."), false)
+               .prop("post_height", Schema.integer("Post height (1..16, defaults to height)."), false)
+               .prop("post_interval", Schema.integer("Place a post every N blocks along segments (0 = corners/ends only)."), false)
+               .prop("post_cap", Schema.string("Optional block/lantern/slab on top of posts."), false)
+               .prop("gates", Schema.array("Optional gate placements: [x,z], [x,y,z], or {pos, block?, width?, open?}.", new JsonObject()), false)
+               .prop("gate_block", Schema.string("Default fence gate id (auto-inferred if omitted)."), false)
+               .prop("follow_terrain", Schema.bool("Snap each column y to ground surface + 1 (default false)."), false)
+               .prop("origin", originArg, false)
+               .prop("rotation", rotationArg, false)
+               .prop("replace_filter", filterArg, false)
+               .prop("auto_connect", connectArg, false)
+               .prop("auto_waterlog", waterlogArg, false)
+               .build(),
+            args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildFence(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
+         )
+      );
+      tools.add(
+         new Tool(
+            "take_screenshot",
+            "Capture the player's current Minecraft viewport as a PNG image (returns metadata + base64 image content for visual inspection).",
+            Schema.object()
+               .prop("max_width", Schema.integer("Resize image width down to at most this many pixels (128..3840, default 1024)."), false)
+               .prop("hide_gui", Schema.bool("Temporarily hide the HUD while taking the screenshot (default false)."), false)
+               .prop("save", Schema.bool("Also save the PNG into Minecraft's screenshots directory (default false)."), false)
+               .prop("save_path", Schema.string("Optional custom output path (implies save=true)."), false)
+               .prop("include_image", Schema.bool("Include base64 PNG image content in the MCP response (default true)."), false)
+               .build(),
+            args -> this.takeScreenshot(new Args(args))
+         )
+      );
+      tools.add(
+         new Tool(
+            "build_status",
+            "Progress of the running build (commands sent, succeeded, failed, server error messages) and the result of the last finished one. wait_seconds waits for the current build to finish.",
+            Schema.object()
+               .prop("wait_seconds", Schema.integer("Wait up to this long for the running build to finish (max 100)."), false)
+               .prop("cancel", Schema.bool("Cancel the running and queued builds."), false)
+               .build(),
+            args -> this.buildStatus(new Args(args))
+         )
+      );
+      tools.add(
+         new Tool(
+            "undo",
+            "Undo the most recent build operations (block states are restored; chest/sign contents are not). With list=true only shows the history.",
+            Schema.object()
+               .prop("steps", Schema.integer("How many operations to undo (default 1)."), false)
+               .prop("list", Schema.bool("Only list the undo history."), false)
+               .build(),
+            args -> this.undo(new Args(args))
+         )
+      );
+      if (Config.ALLOW_COMMANDS.getAsBoolean()) {
+         tools.add(
+            new Tool(
+               "run_command",
+               "Send a command as the player (e.g. /summon armor_stand, /time set day) and return the chat feedback received within ~1.5 s. Prefer the build tools for blocks.",
+               Schema.object().prop("command", Schema.string("Command, with or without the leading slash."), true).build(),
+               args -> this.runCommand(new Args(args))
+            )
+         );
+      }
+
+      return new McpHttpServer.Toolset(tools, INSTRUCTIONS);
+   }
+
+   private static <T> T onClient(Supplier<T> task) throws Exception {
+      Minecraft mc = Minecraft.getInstance();
+      if (mc.isSameThread()) {
+         return task.get();
+      }
+
+      try {
+         return (T)mc.submit(task).get(30L, TimeUnit.SECONDS);
+      } catch (TimeoutException e) {
+         throw new ToolException("The game did not answer within 30s.");
+      }
+   }
+
+   private static Minecraft mc() {
+      return Minecraft.getInstance();
+   }
+
+   private static LocalPlayer self() {
+      LocalPlayer player = mc().player;
+      if (player != null && mc().level != null) {
+         return player;
+      } else {
+         throw new ToolException("The player is not in a world. Join a world or server first.");
+      }
+   }
+
+   private static ClientLevel level() {
+      self();
+      return mc().level;
+   }
+
+   private JsonElement playerInfo(Args args) {
+      LocalPlayer me = self();
+      ClientLevel level = level();
+      Player player = me;
+      if (args.has("player")) {
+         String name = args.string("player");
+         player = level.players()
+            .stream()
+            .filter(p -> p.getName().getString().equalsIgnoreCase(name))
+            .findFirst()
+            .orElseThrow(() -> new ToolException("Player not visible: " + name));
+      }
+
+      Direction facing = player.getDirection();
+      BlockPos front = player.blockPosition().relative(facing, 4);
+      Integer groundY = groundY(level, front.getX(), front.getZ());
+      JsonObject o = new JsonObject();
+      o.addProperty("name", player.getName().getString());
+      o.addProperty("dimension", level.dimension().identifier().toString());
+      o.add("pos", Describe.vec(player.position()));
+      o.add("block_pos", Describe.pos(player.blockPosition()));
+      o.add("eye_pos", Describe.vec(player.getEyePosition()));
+      o.addProperty("yaw", Math.round(player.getYRot() * 10.0F) / 10.0);
+      o.addProperty("pitch", Math.round(player.getXRot() * 10.0F) / 10.0);
+      o.addProperty("facing", facing.getSerializedName());
+      o.add("view_vector", Describe.vec(player.getViewVector(1.0F)));
+      o.addProperty("build_rotation", rotationName(rotationFor(facing)));
+      o.add("suggested_origin", Describe.pos(new BlockPos(front.getX(), groundY == null ? player.blockPosition().getY() : groundY + 1, front.getZ())));
+      o.addProperty(
+         "note",
+         "suggested_origin is on the ground 4 blocks in front of the player. With build_rotation, local +z points away from the player and local +x to their left; shift the origin so the structure is centred."
+      );
+      o.addProperty("world_min_y", level.getMinY());
+      o.addProperty("world_max_y", level.getMaxY());
+      o.addProperty("render_distance_chunks", mc().options.getEffectiveRenderDistance());
+      ClientPacketListener connection = mc().getConnection();
+      o.addProperty("multiplayer", mc().getSingleplayerServer() == null);
+      o.addProperty("can_setblock", connection != null && connection.getCommands().getRoot().getChild("setblock") != null);
+      o.addProperty("can_fill", connection != null && connection.getCommands().getRoot().getChild("fill") != null);
+      JsonArray visible = new JsonArray();
+      level.players().forEach(p -> visible.add(p.getName().getString()));
+      o.add("visible_players", visible);
+      return o;
+   }
+
+   private JsonElement lookTarget(Args args) {
+      LocalPlayer player = self();
+      ClientLevel level = level();
+      double range = Math.min(Math.max(args.number("range", 32.0), 1.0), 256.0);
+      JsonObject o = new JsonObject();
+      HitResult blockHit = player.pick(range, 1.0F, false);
+      double blockDist = range;
+      if (blockHit instanceof BlockHitResult bhr && bhr.getType() == Type.BLOCK) {
+         BlockPos pos = bhr.getBlockPos();
+         JsonObject b = Describe.block(level.getBlockState(pos), true);
+         b.add("pos", Describe.pos(pos));
+         b.addProperty("face", bhr.getDirection().getSerializedName());
+         b.add("place_against_pos", Describe.pos(pos.relative(bhr.getDirection())));
+         o.add("looking_at_block", b);
+         blockDist = bhr.getLocation().distanceTo(player.getEyePosition());
+      } else {
+         o.add("looking_at_block", null);
+      }
+
+      if (player.pick(range, 1.0F, true) instanceof BlockHitResult fhr && fhr.getType() == Type.BLOCK) {
+         FluidState fluid = level.getFluidState(fhr.getBlockPos());
+         if (!fluid.isEmpty()) {
+            JsonObject f = Describe.fluid(fluid, true);
+            f.add("pos", Describe.pos(fhr.getBlockPos()));
+            o.add("looking_at_fluid", f);
+         }
+      }
+
+      if (!o.has("looking_at_fluid")) {
+         o.add("looking_at_fluid", null);
+      }
+
+      Entity target = mc().crosshairPickEntity;
+      if (target == null) {
+         Vec3 eye = player.getEyePosition();
+         Vec3 view = player.getViewVector(1.0F);
+         AABB sweep = player.getBoundingBox().expandTowards(view.scale(blockDist)).inflate(1.0);
+         EntityHitResult hit = ProjectileUtil.getEntityHitResult(
+            player, eye, eye.add(view.scale(blockDist)), sweep, ex -> !ex.isSpectator() && ex.isPickable(), blockDist * blockDist
+         );
+         target = hit == null ? null : hit.getEntity();
+      }
+
+      if (target != null) {
+         JsonObject e = Describe.entity(target);
+         e.addProperty("distance", Math.round(target.position().distanceTo(player.getEyePosition()) * 100.0) / 100.0);
+         o.add("looking_at_entity", e);
+      } else {
+         o.add("looking_at_entity", null);
+      }
+
+      return o;
+   }
+
+   private JsonElement inspectBlock(Args args) {
+      ClientLevel level = level();
+      BlockPos pos = args.pos("pos");
+      requireLoaded(level, pos);
+      JsonObject o = Describe.block(level.getBlockState(pos), true);
+      o.add("pos", Describe.pos(pos));
+      FluidState fluid = level.getFluidState(pos);
+      o.add("fluid", fluid.isEmpty() ? null : Describe.fluid(fluid, true));
+      JsonArray entities = new JsonArray();
+
+      for (Entity e : level.getEntities((Entity)null, new AABB(pos), ex -> true)) {
+         entities.add(Describe.entity(e));
+      }
+
+      o.add("entities", entities);
+      o.addProperty("sky_light", level.getBrightness(LightLayer.SKY, pos));
+      o.addProperty("block_light", level.getBrightness(LightLayer.BLOCK, pos));
+      return o;
+   }
+
+   private JsonElement scanRegion(Args args) {
+      ClientLevel level = level();
+      BlockPos a = args.pos("from");
+      BlockPos b = args.pos("to");
+      BlockPos min = new BlockPos(Math.min(a.getX(), b.getX()), Math.min(a.getY(), b.getY()), Math.min(a.getZ(), b.getZ()));
+      BlockPos max = new BlockPos(Math.max(a.getX(), b.getX()), Math.max(a.getY(), b.getY()), Math.max(a.getZ(), b.getZ()));
+      long sx = max.getX() - min.getX() + 1L;
+      long sy = max.getY() - min.getY() + 1L;
+      long sz = max.getZ() - min.getZ() + 1L;
+      long volume = sx * sy * sz;
+      if (volume > Config.MAX_SCAN_VOLUME.getAsInt()) {
+         throw new ToolException("Region is " + volume + " blocks; the limit is " + Config.MAX_SCAN_VOLUME.getAsInt() + ". Scan smaller pieces.");
+      }
+
+      boolean withTags = args.bool("include_tags", true);
+      Map<BlockState, Integer> palette = new LinkedHashMap<>();
+      JsonArray layers = new JsonArray();
+      MutableBlockPos cursor = new MutableBlockPos();
+      boolean anyUnloaded = false;
+
+      for (int y = min.getY(); y <= max.getY(); y++) {
+         JsonArray rows = new JsonArray();
+
+         for (int z = min.getZ(); z <= max.getZ(); z++) {
+            StringBuilder row = new StringBuilder();
+
+            for (int x = min.getX(); x <= max.getX(); x++) {
+               if (x > min.getX()) {
+                  row.append(' ');
+               }
+
+               cursor.set(x, y, z);
+               if (!level.hasChunkAt(cursor)) {
+                  row.append('?');
+                  anyUnloaded = true;
+               } else {
+                  BlockState state = level.getBlockState(cursor);
+                  row.append(palette.computeIfAbsent(state, s -> palette.size()));
+               }
+            }
+
+            rows.add(row.toString());
+         }
+
+         layers.add(rows);
+      }
+
+      JsonArray paletteJson = new JsonArray();
+      palette.forEach((state, idx) -> {
+         JsonObject entry = Describe.block(state, withTags);
+         entry.addProperty("index", idx);
+         paletteJson.add(entry);
+      });
+      JsonObject o = new JsonObject();
+      o.add("origin", Describe.pos(min));
+      o.add("size", Describe.pos(new BlockPos((int)sx, (int)sy, (int)sz)));
+      o.addProperty("layout", "layers[y - origin.y][z - origin.z] is a row of palette indices for x = origin.x .. origin.x + size.x - 1");
+      if (anyUnloaded) {
+         o.addProperty("warning", "'?' marks chunks outside the player's render distance.");
+      }
+
+      o.add("palette", paletteJson);
+      o.add("layers", layers);
+      if (args.bool("include_entities", true)) {
+         JsonArray entities = new JsonArray();
+         AABB box = new AABB(min.getX(), min.getY(), min.getZ(), max.getX() + 1, max.getY() + 1, max.getZ() + 1);
+
+         for (Entity e : level.getEntities((Entity)null, box, ex -> true)) {
+            entities.add(Describe.entity(e));
+         }
+
+         o.add("entities", entities);
+      }
+
+      return o;
+   }
+
+   private JsonElement terrain(Args args) {
+      ClientLevel level = level();
+      int[] a = args.xz("from");
+      int[] b = args.xz("to");
+      int minX = Math.min(a[0], b[0]);
+      int maxX = Math.max(a[0], b[0]);
+      int minZ = Math.min(a[1], b[1]);
+      int maxZ = Math.max(a[1], b[1]);
+      long area = (long)(maxX - minX + 1) * (maxZ - minZ + 1);
+      if (area > 16384L) {
+         throw new ToolException("Area is " + area + " columns; the limit is 16384 (128x128).");
+      }
+
+      Map<BlockState, Integer> palette = new LinkedHashMap<>();
+      JsonArray surface = new JsonArray();
+      JsonArray top = new JsonArray();
+
+      for (int z = minZ; z <= maxZ; z++) {
+         StringBuilder heights = new StringBuilder();
+         StringBuilder blocks = new StringBuilder();
+
+         for (int x = minX; x <= maxX; x++) {
+            if (x > minX) {
+               heights.append(' ');
+               blocks.append(' ');
+            }
+
+            Integer y = groundY(level, x, z);
+            if (y == null) {
+               heights.append('?');
+               blocks.append('?');
+            } else {
+               BlockState state = level.getBlockState(new BlockPos(x, y, z));
+               heights.append(y);
+               blocks.append(palette.computeIfAbsent(state, s -> palette.size()));
+            }
+         }
+
+         surface.add(heights.toString());
+         top.add(blocks.toString());
+      }
+
+      JsonArray paletteJson = new JsonArray();
+      palette.forEach((statex, idx) -> {
+         JsonObject entry = new JsonObject();
+         entry.addProperty("index", idx);
+         entry.addProperty("state", BlockStateParser.serialize(statex));
+         if (!statex.getFluidState().isEmpty()) {
+            entry.addProperty("fluid", Describe.id(statex.getFluidState().typeHolder()));
+         }
+
+         paletteJson.add(entry);
+      });
+      JsonObject o = new JsonObject();
+      o.add("from", xzJson(minX, minZ));
+      o.add("to", xzJson(maxX, maxZ));
+      o.addProperty("layout", "surface[z - from.z] and top[z - from.z] are rows for x = from.x .. to.x; '?' = not loaded");
+      o.add("surface", surface);
+      o.add("top", top);
+      o.add("palette", paletteJson);
+      return o;
+   }
+
+   static Integer groundY(ClientLevel level, int x, int z) {
+      if (!level.hasChunk(x >> 4, z >> 4)) {
+         return null;
+      }
+
+      MutableBlockPos cursor = new MutableBlockPos(x, level.getMaxY(), z);
+
+      for (int y = level.getMaxY(); y >= level.getMinY(); y--) {
+         BlockState state = level.getBlockState(cursor.setY(y));
+         if (!state.isAir() && !state.is(BlockTags.LEAVES) && (state.isSolid() || !state.getFluidState().isEmpty())) {
+            return y;
+         }
+      }
+
+      return level.getMinY();
+   }
+
+   private JsonElement describeBlockType(Args args) {
+      Identifier id = Identifier.parse(args.string("block"));
+      Block block = (Block)BuiltInRegistries.BLOCK.getOptional(id).orElseThrow(() -> new ToolException("Unknown block: " + id + ". Use search_blocks."));
+      BlockState def = block.defaultBlockState();
+      JsonObject o = new JsonObject();
+      o.addProperty("block", id.toString());
+      o.addProperty("default_state", BlockStateParser.serialize(def));
+      o.add("properties", Describe.possibleValues(def));
+      o.add("block_tags", Describe.tags(def.typeHolder().tags()));
+      o.addProperty("waterloggable", def.hasProperty(BlockStateProperties.WATERLOGGED));
+      o.addProperty("two_part", def.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF) || def.hasProperty(BlockStateProperties.BED_PART));
+      o.addProperty("has_block_entity", def.hasBlockEntity());
+      o.addProperty("replaceable", def.canBeReplaced());
+      o.addProperty("solid", def.isSolid());
+      String orientation = Orientation.note(block);
+      if (orientation != null) {
+         o.addProperty("orientation", orientation);
+      }
+
+      return o;
+   }
+
+   private JsonElement searchBlocks(Args args) {
+      String query = args.string("query", "").toLowerCase();
+      TagKey<Block> tag = args.has("tag") ? blockTag(args.string("tag")) : null;
+      int limit = Math.max(1, args.integer("limit", 100));
+      JsonArray results = new JsonArray();
+      int total = 0;
+
+      for (Block block : BuiltInRegistries.BLOCK) {
+         Holder<Block> holder = BuiltInRegistries.BLOCK.wrapAsHolder(block);
+         String id = holder.getRegisteredName();
+         if ((query.isEmpty() || id.contains(query)) && (tag == null || holder.is(tag))) {
+            total++;
+            if (results.size() < limit) {
+               results.add(id);
+            }
+         }
+      }
+
+      JsonObject o = new JsonObject();
+      o.addProperty("total", total);
+      o.add("blocks", results);
+      return o;
+   }
+
+   private JsonElement listBlockTags(Args args) {
+      String query = args.string("query", "").toLowerCase();
+      JsonArray results = new JsonArray();
+      BuiltInRegistries.BLOCK
+         .getTags()
+         .filter(set -> set.key().location().toString().contains(query))
+         .sorted((x, y) -> x.key().location().toString().compareTo(y.key().location().toString()))
+         .forEach(set -> {
+            JsonObject t = new JsonObject();
+            t.addProperty("tag", "#" + set.key().location());
+            t.addProperty("blocks", set.size());
+            results.add(t);
+         });
+      JsonObject o = new JsonObject();
+      o.add("tags", results);
+      return o;
+   }
+
+   private JsonElement build(JsonObject json, BuilderTools.Planner planner) throws Exception {
+      Args args = new Args(json);
+      BuildQueue.Job job = onClient(() -> {
+         ClientLevel level = level();
+         requireCommand("setblock");
+         BuilderTools.PlanOptions extra = new BuilderTools.PlanOptions();
+         Map<BlockPos, CommandPlanner.Target> targets = planner.targets(args, level, extra);
+         CommandPlanner.Options opt = new CommandPlanner.Options();
+         opt.autoConnect = args.bool("auto_connect", true);
+         opt.autoWaterlog = args.bool("auto_waterlog", true);
+         opt.maxBlocks = Config.MAX_BLOCKS_PER_CALL.getAsInt();
+         Predicate<BlockState> filter = args.has("replace_filter") ? this.replaceFilter(args.array("replace_filter")) : null;
+         if (extra.extraFilter != null) {
+            filter = filter == null ? extra.extraFilter : filter.and(extra.extraFilter);
+         }
+
+         opt.replaceFilter = filter;
+         CommandPlanner.Plan plan = CommandPlanner.plan(level, targets, opt);
+         if (plan.commands().stream().anyMatch(c -> c.startsWith("fill"))) {
+            requireCommand("fill");
+         }
+
+         JsonObject info = plan.toJson();
+         if (!plan.previous().isEmpty()) {
+            int undoId = this.undo.push(extra.label, level.dimension(), plan.previous());
+            if (undoId >= 0) {
+               info.addProperty("undo_id", undoId);
+            }
+         }
+
+         return BuildQueue.enqueue(extra.label, plan.commands(), info);
+      });
+      return waitFor(job, 100);
+   }
+
+   private static JsonElement waitFor(BuildQueue.Job job, int seconds) throws Exception {
+      try {
+         return (JsonElement)job.done().get(seconds, TimeUnit.SECONDS);
+      } catch (TimeoutException e) {
+         JsonObject status = onClient(BuildQueue::status);
+         status.addProperty("state", "running");
+         status.addProperty("job_id", job.id());
+         status.addProperty("hint", "The build is still being sent. Call build_status with wait_seconds to wait for it.");
+         return status;
+      }
+   }
+
+   private Map<BlockPos, CommandPlanner.Target> placeBlocks(Args args, ClientLevel level, BuilderTools.PlanOptions extra) {
+      BuilderTools.Frame frame = this.frame(args);
+      BuilderTools.StateCache states = new BuilderTools.StateCache(level);
+      Map<BlockPos, CommandPlanner.Target> targets = new LinkedHashMap<>();
+      int i = 0;
+
+      for (JsonElement e : args.array("blocks")) {
+         BlockPos local;
+         String stateStr;
+         if (e.isJsonArray() && e.getAsJsonArray().size() == 4) {
+            JsonArray a = e.getAsJsonArray();
+            local = new BlockPos(a.get(0).getAsInt(), a.get(1).getAsInt(), a.get(2).getAsInt());
+            stateStr = a.get(3).getAsString();
+         } else {
+            if (!e.isJsonObject()) {
+               throw new ToolException("blocks[" + i + "] must be {pos, state} or [x, y, z, state]");
+            }
+
+            JsonObject obj = e.getAsJsonObject();
+            if (!obj.has("pos") || !obj.has("state")) {
+               throw new ToolException("blocks[" + i + "] needs pos and state");
+            }
+
+            local = Args.pos(obj.get("pos"), "blocks[" + i + "].pos");
+            stateStr = obj.get("state").getAsString();
+         }
+
+         targets.put(frame.toWorld(local), frame.target(states.get(stateStr)));
+         i++;
+      }
+
+      extra.label = "place_blocks (" + targets.size() + ")";
+      return targets;
+   }
+
+   private Map<BlockPos, CommandPlanner.Target> fill(Args args, ClientLevel level, BuilderTools.PlanOptions extra) {
+      BuilderTools.Frame frame = this.frame(args);
+      CommandPlanner.Target target = frame.target(new BuilderTools.StateCache(level).get(args.string("state")));
+      CommandPlanner.Target air = new CommandPlanner.Target(Blocks.AIR.defaultBlockState(), Set.of());
+      BlockPos a = frame.toWorld(args.pos("from"));
+      BlockPos b = frame.toWorld(args.pos("to"));
+      int minX = Math.min(a.getX(), b.getX());
+      int maxX = Math.max(a.getX(), b.getX());
+      int minY = Math.min(a.getY(), b.getY());
+      int maxY = Math.max(a.getY(), b.getY());
+      int minZ = Math.min(a.getZ(), b.getZ());
+      int maxZ = Math.max(a.getZ(), b.getZ());
+      checkVolume((long)(maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1));
+      String mode = args.string("mode", "replace");
+      Map<BlockPos, CommandPlanner.Target> targets = new LinkedHashMap<>();
+
+      for (int y = minY; y <= maxY; y++) {
+         for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+               boolean edge = x == minX || x == maxX || y == minY || y == maxY || z == minZ || z == maxZ;
+               switch (mode) {
+                  case "replace":
+                  case "keep":
+                     targets.put(new BlockPos(x, y, z), target);
+                     break;
+                  case "hollow":
+                     targets.put(new BlockPos(x, y, z), edge ? target : air);
+                     break;
+                  case "outline":
+                     if (edge) {
+                        targets.put(new BlockPos(x, y, z), target);
+                     }
+                     break;
+                  default:
+                     throw new ToolException("Unknown mode: " + mode);
+               }
+            }
+         }
+      }
+
+      if (mode.equals("keep")) {
+         extra.extraFilter = BlockStateBase::canBeReplaced;
+      }
+
+      extra.label = "fill " + mode;
+      return targets;
+   }
+
+   private Map<BlockPos, CommandPlanner.Target> drawShape(Args args, ClientLevel level, BuilderTools.PlanOptions extra) {
+      CommandPlanner.Target target = new BuilderTools.StateCache(level).get(args.string("state"));
+      String shape = args.string("shape");
+      boolean hollow = args.bool("hollow", false);
+      Map<BlockPos, CommandPlanner.Target> targets = new LinkedHashMap<>();
+      switch (shape) {
+         case "sphere":
+         case "dome": {
+            BlockPos c = args.pos("center");
+            double r = args.number("radius", 0.0);
+            if (r <= 0.0) {
+               throw new ToolException("radius must be > 0");
+            }
+
+            int ri = (int)Math.ceil(r);
+            checkVolume((long)Math.pow(2 * ri + 1, 3.0));
+            Predicate<int[]> inside = px -> px[0] * px[0] + px[1] * px[1] + px[2] * px[2] <= (r + 0.5) * (r + 0.5);
+
+            for (int dy = shape.equals("dome") ? 0 : -ri; dy <= ri; dy++) {
+               for (int dz = -ri; dz <= ri; dz++) {
+                  for (int dx = -ri; dx <= ri; dx++) {
+                     if (inside.test(new int[]{dx, dy, dz}) && (!hollow || !isInterior(inside, dx, dy, dz, true))) {
+                        targets.put(c.offset(dx, dy, dz), target);
+                     }
+                  }
+               }
+            }
+            break;
+         }
+         case "cylinder": {
+            BlockPos c = args.pos("center");
+            double r = args.number("radius", 0.0);
+            int h = args.integer("height", 1);
+            if (r <= 0.0 || h <= 0) {
+               throw new ToolException("radius and height must be > 0");
+            }
+
+            String axis = args.string("axis", "y");
+            int ri = (int)Math.ceil(r);
+            checkVolume((long)(2 * ri + 1) * (2 * ri + 1) * h);
+            Predicate<int[]> inside = px -> px[0] * px[0] + px[2] * px[2] <= (r + 0.5) * (r + 0.5);
+
+            for (int t = 0; t < h; t++) {
+               for (int u = -ri; u <= ri; u++) {
+                  for (int v = -ri; v <= ri; v++) {
+                     if (inside.test(new int[]{u, 0, v}) && (!hollow || !isInterior(inside, u, 0, v, false))) {
+                        BlockPos p = switch (axis) {
+                           case "x" -> c.offset(t, u, v);
+                           case "z" -> c.offset(u, v, t);
+                           default -> c.offset(u, t, v);
+                        };
+                        targets.put(p, target);
+                     }
+                  }
+               }
+            }
+            break;
+         }
+         case "line":
+            BlockPos from = args.pos("from");
+            BlockPos to = args.pos("to");
+            int n = Math.max(Math.abs(to.getX() - from.getX()), Math.max(Math.abs(to.getY() - from.getY()), Math.abs(to.getZ() - from.getZ())));
+            checkVolume(n + 1L);
+
+            for (int s = 0; s <= n; s++) {
+               double t = n == 0 ? 0.0 : (double)s / n;
+               targets.put(
+                  new BlockPos(
+                     (int)Math.round(from.getX() + (to.getX() - from.getX()) * t),
+                     (int)Math.round(from.getY() + (to.getY() - from.getY()) * t),
+                     (int)Math.round(from.getZ() + (to.getZ() - from.getZ()) * t)
+                  ),
+                  target
+               );
+            }
+            break;
+         default:
+            throw new ToolException("Unknown shape: " + shape);
+      }
+
+      extra.label = "draw_shape " + shape;
+      return targets;
+   }
+
+   private static boolean isInterior(Predicate<int[]> inside, int x, int y, int z, boolean checkY) {
+      return inside.test(new int[]{x + 1, y, z})
+         && inside.test(new int[]{x - 1, y, z})
+         && inside.test(new int[]{x, y, z + 1})
+         && inside.test(new int[]{x, y, z - 1})
+         && (!checkY || inside.test(new int[]{x, y + 1, z}) && inside.test(new int[]{x, y - 1, z}));
+   }
+
+   private Map<BlockPos, CommandPlanner.Target> placeBlueprint(Args args, ClientLevel level, BuilderTools.PlanOptions extra) {
+      BuilderTools.Frame frame = new BuilderTools.Frame(args.pos("origin"), rotation(args.string("rotation", "none")));
+      BuilderTools.StateCache states = new BuilderTools.StateCache(level);
+      Map<Character, CommandPlanner.Target> palette = new HashMap<>();
+
+      for (Entry<String, JsonElement> e : args.object("palette").entrySet()) {
+         if (e.getKey().length() != 1) {
+            throw new ToolException("Palette keys must be single characters, got '" + e.getKey() + "'");
+         }
+
+         if (e.getKey().equals(" ")) {
+            throw new ToolException("' ' is reserved for 'leave unchanged'");
+         }
+
+         palette.put(e.getKey().charAt(0), frame.target(states.get(e.getValue().getAsString())));
+      }
+
+      Map<BlockPos, CommandPlanner.Target> targets = new LinkedHashMap<>();
+      JsonArray layers = args.array("layers");
+
+      for (int y = 0; y < layers.size(); y++) {
+         JsonArray rows = layers.get(y).getAsJsonArray();
+
+         for (int z = 0; z < rows.size(); z++) {
+            String row = rows.get(z).getAsString();
+
+            for (int x = 0; x < row.length(); x++) {
+               char ch = row.charAt(x);
+               if (ch != ' ') {
+                  CommandPlanner.Target target = palette.get(ch);
+                  if (target == null) {
+                     throw new ToolException("Character '" + ch + "' at layer " + y + ", row " + z + ", column " + x + " is not in the palette");
+                  }
+
+                  targets.put(frame.toWorld(x, y, z), target);
+               }
+            }
+         }
+      }
+
+      extra.label = "place_blueprint (" + targets.size() + ")";
+      return targets;
+   }
+
+   private JsonElement buildStatus(Args args) throws Exception {
+      if (args.bool("cancel", false)) {
+         int n = onClient(() -> BuildQueue.cancelAll("cancelled by build_status"));
+         JsonObject o = new JsonObject();
+         o.addProperty("cancelled_jobs", n);
+         o.addProperty("note", "Blocks already sent stay placed; use undo to revert them.");
+         return o;
+      }
+
+      int wait = Math.min(Math.max(args.integer("wait_seconds", 0), 0), 100);
+      long deadline = System.currentTimeMillis() + wait * 1000L;
+
+      JsonObject status;
+      for (status = onClient(BuildQueue::status);
+         System.currentTimeMillis() < deadline && (!status.get("current").isJsonNull() || status.get("queued_jobs").getAsInt() > 0);
+         status = onClient(BuildQueue::status)
+      ) {
+         Thread.sleep(500L);
+      }
+
+      return status;
+   }
+
+   private JsonElement undo(Args args) throws Exception {
+      if (args.bool("list", false)) {
+         JsonObject o = new JsonObject();
+         o.add("history", this.undo.list());
+         return o;
+      }
+
+      int steps = Math.max(1, args.integer("steps", 1));
+      List<BuildQueue.Job> jobs = onClient(() -> {
+         ClientLevel level = level();
+         requireCommand("setblock");
+         List<BuildQueue.Job> queued = new ArrayList<>();
+
+         for (int i = 0; i < steps; i++) {
+            UndoHistory.Entry entry = this.undo.pop();
+            if (entry == null) {
+               break;
+            }
+
+            if (!entry.dimension().equals(level.dimension())) {
+               throw new ToolException("Undo entry " + entry.id() + " belongs to " + entry.dimension().identifier() + "; go to that dimension first.");
+            }
+
+            JsonObject info = new JsonObject();
+            info.addProperty("undo_of", entry.id());
+            info.addProperty("restoring_blocks", entry.previous().size());
+            queued.add(BuildQueue.enqueue("undo " + entry.label(), CommandPlanner.restoreCommands(entry.previous()), info));
+         }
+
+         return queued;
+      });
+      JsonArray results = new JsonArray();
+
+      for (BuildQueue.Job job : jobs) {
+         results.add(waitFor(job, 100));
+      }
+
+      JsonObject o = new JsonObject();
+      o.add("undone", results);
+      o.add("remaining_history", this.undo.list());
+      return o;
+   }
+
+   private JsonElement runCommand(Args args) throws Exception {
+      String command = args.string("command").trim();
+      String cmd = command.startsWith("/") ? command.substring(1) : command;
+      List<String> lines = BuildQueue.startCapture();
+
+      try {
+         onClient(() -> {
+            self();
+            ClientPacketListener connection = mc().getConnection();
+            if (connection == null) {
+               throw new ToolException("Not connected.");
+            }
+
+            connection.sendCommand(cmd);
+            return null;
+         });
+         Thread.sleep(1500L);
+      } finally {
+         BuildQueue.stopCapture(lines);
+      }
+
+      JsonObject o = new JsonObject();
+      o.addProperty("command", "/" + cmd);
+      JsonArray out = new JsonArray();
+      lines.forEach(out::add);
+      o.add("chat_feedback", out);
+      return o;
+   }
+
+   private JsonElement takeScreenshot(Args args) throws Exception {
+      int maxWidth = Math.max(128, Math.min(3840, args.integer("max_width", 1024)));
+      boolean hideGui = args.bool("hide_gui", false);
+      boolean includeImage = args.bool("include_image", true);
+      String savePathArg = args.has("save_path") ? args.string("save_path").trim() : null;
+      boolean save = args.bool("save", false) || (savePathArg != null && !savePathArg.isEmpty());
+
+      JsonObject meta = onClient(() -> {
+         LocalPlayer player = self();
+         ClientLevel lvl = level();
+         JsonObject m = new JsonObject();
+         m.addProperty("dimension", lvl.dimension().identifier().toString());
+         m.add("player_pos", Describe.vec(player.position()));
+         m.addProperty("yaw", Math.round(player.getYRot() * 10.0F) / 10.0);
+         m.addProperty("pitch", Math.round(player.getXRot() * 10.0F) / 10.0);
+         m.addProperty("facing", player.getDirection().getSerializedName());
+         return m;
+      });
+
+      CompletableFuture<CapturedShot> future = new CompletableFuture<>();
+      Minecraft mc = mc();
+      java.util.concurrent.atomic.AtomicBoolean hudToggled = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+      mc.execute(() -> {
+         try {
+            if (hideGui && mc.gui != null && mc.gui.hud != null && !mc.gui.hud.isHidden()) {
+               mc.gui.hud.toggle();
+               hudToggled.set(true);
+               BuildQueue.scheduleAfterTicks(2, () -> captureAndRestoreHud(mc, hudToggled, maxWidth, save, savePathArg, future));
+            } else {
+               captureAndRestoreHud(mc, hudToggled, maxWidth, save, savePathArg, future);
+            }
+         } catch (Throwable t) {
+            restoreHudIfToggled(mc, hudToggled);
+            future.completeExceptionally(t);
+         }
+      });
+
+      CapturedShot shot;
+      try {
+         shot = future.get(15L, TimeUnit.SECONDS);
+      } catch (TimeoutException e) {
+         mc.execute(() -> restoreHudIfToggled(mc, hudToggled));
+         throw new ToolException("Timed out waiting for Minecraft to render a screenshot.");
+      } catch (ExecutionException e) {
+         mc.execute(() -> restoreHudIfToggled(mc, hudToggled));
+         Throwable cause = e.getCause() != null ? e.getCause() : e;
+         throw new ToolException("Failed to capture screenshot: " + cause.getMessage());
+      }
+
+      meta.addProperty("width", shot.width());
+      meta.addProperty("height", shot.height());
+      meta.addProperty("bytes", shot.png().length);
+      if (shot.savedPath() != null) {
+         meta.addProperty("saved_path", shot.savedPath());
+      }
+
+      JsonArray content = new JsonArray();
+      JsonObject textBlock = new JsonObject();
+      textBlock.addProperty("type", "text");
+      textBlock.addProperty("text", meta.toString());
+      content.add(textBlock);
+
+      if (includeImage) {
+         JsonObject imgBlock = new JsonObject();
+         imgBlock.addProperty("type", "image");
+         imgBlock.addProperty("data", Base64.getEncoder().encodeToString(shot.png()));
+         imgBlock.addProperty("mimeType", "image/png");
+         content.add(imgBlock);
+      }
+
+      JsonObject out = new JsonObject();
+      out.add("_mcp_content", content);
+      return out;
+   }
+
+   private static void restoreHudIfToggled(Minecraft mc, java.util.concurrent.atomic.AtomicBoolean hudToggled) {
+      if (hudToggled.compareAndSet(true, false) && mc.gui != null && mc.gui.hud != null && mc.gui.hud.isHidden()) {
+         mc.gui.hud.toggle();
+      }
+   }
+
+   private static void captureAndRestoreHud(
+      Minecraft mc,
+      java.util.concurrent.atomic.AtomicBoolean hudToggled,
+      int maxWidth,
+      boolean save,
+      String savePathArg,
+      CompletableFuture<CapturedShot> future
+   ) {
+      try {
+         Screenshot.takeScreenshot(mc.gameRenderer.mainRenderTarget(), 1, img -> {
+            try (NativeImage src = img) {
+               int srcW = src.getWidth();
+               int srcH = src.getHeight();
+               int outW = srcW;
+               int outH = srcH;
+               byte[] pngBytes;
+               if (srcW > maxWidth) {
+                  outW = maxWidth;
+                  outH = Math.max(1, Math.round((float)srcH * maxWidth / srcW));
+                  try (NativeImage resized = new NativeImage(src.format(), outW, outH, false)) {
+                     src.resizeSubRectTo(0, 0, srcW, srcH, resized);
+                     pngBytes = encodePng(resized);
+                  }
+               } else {
+                  pngBytes = encodePng(src);
+               }
+
+               String savedPath = null;
+               if (save) {
+                  Path target = (savePathArg != null && !savePathArg.isEmpty())
+                     ? Path.of(savePathArg)
+                     : mc.gameDirectory.toPath().resolve("screenshots").resolve("mcpbuilder_" + System.currentTimeMillis() + ".png");
+                  if (!target.isAbsolute()) {
+                     target = mc.gameDirectory.toPath().resolve(target);
+                  }
+                  if (target.getParent() != null) {
+                     Files.createDirectories(target.getParent());
+                  }
+                  Files.write(target, pngBytes);
+                  savedPath = target.toAbsolutePath().toString();
+               }
+
+               future.complete(new CapturedShot(pngBytes, outW, outH, savedPath));
+            } catch (Throwable t) {
+               future.completeExceptionally(t);
+            } finally {
+               mc.execute(() -> restoreHudIfToggled(mc, hudToggled));
+            }
+         });
+      } catch (Throwable t) {
+         mc.execute(() -> restoreHudIfToggled(mc, hudToggled));
+         future.completeExceptionally(t);
+      }
+   }
+
+   private static byte[] encodePng(NativeImage image) throws IOException {
+      Path tmp = Files.createTempFile("mcpbuilder-shot-", ".png");
+      try {
+         image.writeToFile(tmp);
+         return Files.readAllBytes(tmp);
+      } finally {
+         Files.deleteIfExists(tmp);
+      }
+   }
+
+   private record CapturedShot(byte[] png, int width, int height, String savedPath) {
+   }
+
+   private BuilderTools.Frame frame(Args args) {
+      return new BuilderTools.Frame(args.pos("origin", BlockPos.ZERO), rotation(args.string("rotation", "none")));
+   }
+
+   private static void requireCommand(String name) {
+      ClientPacketListener connection = mc().getConnection();
+      if (connection == null || connection.getCommands().getRoot().getChild(name) == null) {
+         throw new ToolException(
+            "The server does not let this player use /"
+               + name
+               + ". Ask for operator rights (or the minecraft.command."
+               + name
+               + " permission); in singleplayer enable cheats."
+         );
+      }
+   }
+
+   private static void requireLoaded(ClientLevel level, BlockPos pos) {
+      if (!level.hasChunkAt(pos)) {
+         throw new ToolException("Position " + pos.toShortString() + " is outside the loaded area.");
+      }
+   }
+
+   private Predicate<BlockState> replaceFilter(JsonArray entries) {
+      Predicate<BlockState> filter = sx -> false;
+
+      for (JsonElement e : entries) {
+         String s = e.getAsString().trim();
+         if (s.startsWith("#")) {
+            TagKey<Block> tag = blockTag(s);
+            filter = filter.or(state -> state.is(tag));
+         } else {
+            Block block = (Block)BuiltInRegistries.BLOCK
+               .getOptional(Identifier.parse(s))
+               .orElseThrow(() -> new ToolException("Unknown block in replace_filter: " + s));
+            filter = filter.or(state -> state.is(block));
+         }
+      }
+
+      return filter;
+   }
+
+   private static TagKey<Block> blockTag(String s) {
+      String name = s.startsWith("#") ? s.substring(1) : s;
+      Identifier id = Identifier.parse(name);
+      TagKey<Block> tag = TagKey.create(Registries.BLOCK, id);
+      if (BuiltInRegistries.BLOCK.getTags().noneMatch(set -> set.key().equals(tag))) {
+         throw new ToolException("Unknown block tag: #" + id + ". Use list_block_tags.");
+      } else {
+         return tag;
+      }
+   }
+
+   static void checkVolume(long volume) {
+      if (volume > Config.MAX_BLOCKS_PER_CALL.getAsInt()) {
+         throw new ToolException("Shape covers " + volume + " blocks; the limit per call is " + Config.MAX_BLOCKS_PER_CALL.getAsInt() + ". Split it up.");
+      }
+   }
+
+   private static Rotation rotation(String name) {
+      return switch (name) {
+         case "none", "" -> Rotation.NONE;
+         case "clockwise_90", "90" -> Rotation.CLOCKWISE_90;
+         case "clockwise_180", "180" -> Rotation.CLOCKWISE_180;
+         case "counterclockwise_90", "270", "-90" -> Rotation.COUNTERCLOCKWISE_90;
+         default -> throw new ToolException("Unknown rotation: " + name);
+      };
+   }
+
+   private static String rotationName(Rotation r) {
+      return switch (r) {
+         case NONE -> "none";
+         case CLOCKWISE_90 -> "clockwise_90";
+         case CLOCKWISE_180 -> "clockwise_180";
+         case COUNTERCLOCKWISE_90 -> "counterclockwise_90";
+         default -> throw new MatchException(null, null);
+      };
+   }
+
+   private static Rotation rotationFor(Direction facing) {
+      return switch (facing) {
+         case WEST -> Rotation.CLOCKWISE_90;
+         case NORTH -> Rotation.CLOCKWISE_180;
+         case EAST -> Rotation.COUNTERCLOCKWISE_90;
+         default -> Rotation.NONE;
+      };
+   }
+
+   private static JsonArray xzJson(int x, int z) {
+      JsonArray arr = new JsonArray();
+      arr.add(x);
+      arr.add(z);
+      return arr;
+   }
+
+   record Frame(BlockPos origin, Rotation rotation) {
+      BlockPos toWorld(int x, int y, int z) {
+         return this.origin.offset(new BlockPos(x, y, z).rotate(this.rotation));
+      }
+
+      BlockPos toWorld(BlockPos local) {
+         return this.toWorld(local.getX(), local.getY(), local.getZ());
+      }
+
+      CommandPlanner.Target target(CommandPlanner.Target t) {
+         if (this.rotation == Rotation.NONE) {
+            return t;
+         }
+
+         BlockState rotated = t.state().rotate(this.rotation);
+         if (t.explicit() == null) {
+            return new CommandPlanner.Target(rotated, null);
+         }
+
+         Set<String> names = new HashSet<>();
+
+         for (String name : t.explicit()) {
+            Direction dir = Direction.byName(name);
+            names.add(dir != null && dir.getAxis().isHorizontal() ? this.rotation.rotate(dir).getSerializedName() : name);
+         }
+
+         return new CommandPlanner.Target(rotated, names);
+      }
+   }
+
+   static final class PlanOptions {
+      Predicate<BlockState> extraFilter;
+      String label = "build";
+   }
+
+   private interface Planner {
+      Map<BlockPos, CommandPlanner.Target> targets(Args var1, ClientLevel var2, BuilderTools.PlanOptions var3);
+   }
+
+   static final class StateCache {
+      private final HolderLookup<Block> blocks;
+      private final Map<String, CommandPlanner.Target> cache = new HashMap<>();
+
+      StateCache(ClientLevel level) {
+         this.blocks = level.holderLookup(Registries.BLOCK);
+      }
+
+      CommandPlanner.Target get(String input) {
+         return this.cache.computeIfAbsent(input.trim(), s -> {
+            try {
+               BlockResult result = BlockStateParser.parseForBlock(this.blocks, s, false);
+               Set<String> explicit = new HashSet<>();
+
+               for (Property<?> p : result.properties().keySet()) {
+                  explicit.add(p.getName());
+               }
+
+               return new CommandPlanner.Target(result.blockState(), explicit);
+            } catch (CommandSyntaxException e) {
+               throw new ToolException("Invalid block state '" + s + "': " + e.getMessage() + ". Use describe_block_type to see valid properties.");
+            }
+         });
+      }
+   }
+}
