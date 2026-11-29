@@ -1,11 +1,12 @@
 package com.mcpbuilder.world;
 
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.Map.Entry;
 import net.minecraft.core.BlockPos;
@@ -58,97 +59,136 @@ public final class AutoConnector {
    private static final Set<String> WALL_PROPS = Set.of("north", "south", "east", "west", "up");
    private static final Set<String> STAIR_PROPS = Set.of("shape");
    private static final Set<String> GATE_PROPS = Set.of("in_wall");
-   private static final ScheduledTickAccess NOOP_TICKS = new NoopScheduledTickAccess();
+   public static final ScheduledTickAccess NOOP_TICKS = new NoopScheduledTickAccess();
 
    private AutoConnector() {
    }
 
-   public static void resolve(Level level, Map<BlockPos, CommandPlanner.Target> filtered, boolean updateExistingNeighbors) {
+   /**
+    * Recomputes connectable blocks until nothing changes any more.
+    *
+    * <p>Planned blocks are always computed. With updateExistingNeighbors, existing world blocks next to a
+    * real change are recomputed too, and so is whatever depends on them (a wall under a changed wall).
+    * Only connection properties change; no existing block is ever replaced by another block.
+    */
+   public static void resolve(WorldView world, Map<BlockPos, CommandPlanner.Target> filtered, boolean updateExistingNeighbors) {
       if (filtered.isEmpty()) {
          return;
       }
 
+      Map<BlockPos, CommandPlanner.Target> planned = new HashMap<>(filtered);
       Map<BlockPos, BlockState> overlay = new HashMap<>(filtered.size() * 2);
-      for (Entry<BlockPos, CommandPlanner.Target> e : filtered.entrySet()) {
+      for (Entry<BlockPos, CommandPlanner.Target> e : planned.entrySet()) {
          overlay.put(e.getKey(), e.getValue().state());
       }
 
-      VirtualLevelReader reader = new VirtualLevelReader(level, overlay);
+      VirtualLevelReader reader = new VirtualLevelReader(world, overlay);
       RandomSource rand = RandomSource.create(0L);
 
-      // Pass 1: resolve every connectable planned block against the combined world + overlay.
-      List<BlockPos> wallPositions = new ArrayList<>();
-      List<BlockPos> plannedKeys = new ArrayList<>(filtered.keySet());
-      for (BlockPos pos : plannedKeys) {
-         CommandPlanner.Target target = filtered.get(pos);
-         Block block = target.state().getBlock();
-         if (isConnectable(block)) {
-            BlockState resolved = recompute(reader, pos, target.state(), target.explicit(), rand);
-            overlay.put(pos, resolved);
-            if (block instanceof WallBlock) {
-               wallPositions.add(pos);
+      // Highest first: a wall needs the final state of the wall above it.
+      PriorityQueue<BlockPos> queue = new PriorityQueue<>(
+         Comparator.<BlockPos>comparingInt(BlockPos::getY).reversed()
+            .thenComparingInt(BlockPos::getZ)
+            .thenComparingInt(BlockPos::getX)
+      );
+      Set<BlockPos> queued = new HashSet<>();
+      Set<BlockPos> touched = new LinkedHashSet<>();
+
+      for (BlockPos pos : filtered.keySet()) {
+         if (isConnectable(planned.get(pos).state().getBlock()) && queued.add(pos)) {
+            queue.add(pos);
+         }
+      }
+
+      if (updateExistingNeighbors) {
+         for (BlockPos pos : filtered.keySet()) {
+            if (world.get(pos) != planned.get(pos).state()) {
+               enqueueExisting(world, reader, planned, pos, queue, queued);
             }
          }
       }
 
-      // Pass 2: resolve stacked walls top-down so lower walls compute TALL vs LOW from upper walls.
-      if (wallPositions.size() > 1) {
-         wallPositions.sort(Comparator.<BlockPos>comparingInt(BlockPos::getY).reversed());
-         for (BlockPos pos : wallPositions) {
-            CommandPlanner.Target target = filtered.get(pos);
-            BlockState resolved = recompute(reader, pos, overlay.get(pos), target.explicit(), rand);
-            overlay.put(pos, resolved);
+      // Connection states settle in a few passes; the budget only guards against a cycle.
+      long budget = 16L * (queue.size() + filtered.size()) + 4096L;
+
+      while (!queue.isEmpty() && budget-- > 0) {
+         BlockPos pos = queue.poll();
+         queued.remove(pos);
+         CommandPlanner.Target target = planned.get(pos);
+         BlockState before = reader.getBlockState(pos);
+         if (!isConnectable(before.getBlock())) {
+            continue;
+         }
+
+         BlockState after = recompute(
+            reader, pos, before, target == null ? null : target.state(), target == null ? null : target.explicit(), rand
+         );
+         if (target == null) {
+            touched.add(pos);
+         }
+
+         if (after == before) {
+            continue;
+         }
+
+         overlay.put(pos, after);
+
+         for (Direction dir : Direction.values()) {
+            BlockPos next = pos.relative(dir);
+            boolean isPlanned = planned.containsKey(next);
+            if ((isPlanned || updateExistingNeighbors && world.isLoaded(next))
+               && isConnectable(reader.getBlockState(next).getBlock())
+               && queued.add(next)) {
+               queue.add(next);
+            }
          }
       }
 
-      for (BlockPos pos : plannedKeys) {
-         CommandPlanner.Target target = filtered.get(pos);
+      for (Entry<BlockPos, CommandPlanner.Target> e : planned.entrySet()) {
+         CommandPlanner.Target target = e.getValue();
          Block block = target.state().getBlock();
          if (!isConnectable(block)) {
             continue;
          }
 
-         BlockState resolved = overlay.get(pos);
-         Set<String> explicit = target.explicit();
-         Set<String> nextExplicit;
-         if (explicit == null) {
-            nextExplicit = null;
-         } else {
-            nextExplicit = new HashSet<>(explicit);
+         Set<String> nextExplicit = null;
+         if (target.explicit() != null) {
+            nextExplicit = new HashSet<>(target.explicit());
             nextExplicit.addAll(autoProps(block));
          }
-         filtered.put(pos, new CommandPlanner.Target(resolved, nextExplicit));
+
+         filtered.put(e.getKey(), new CommandPlanner.Target(overlay.get(e.getKey()), nextExplicit));
       }
 
-      // Update existing connectable world neighbours adjacent to newly placed blocks.
-      if (updateExistingNeighbors) {
-         Set<BlockPos> neighborCandidates = new HashSet<>();
-         for (BlockPos pos : plannedKeys) {
-            for (Direction dir : Direction.values()) {
-               BlockPos nPos = pos.relative(dir);
-               if (!filtered.containsKey(nPos) && level.isInWorldBounds(nPos) && level.hasChunkAt(nPos)) {
-                  neighborCandidates.add(nPos);
-               }
-            }
-         }
-
-         List<BlockPos> sortedNeighbors = new ArrayList<>(neighborCandidates);
-         sortedNeighbors.sort(Comparator.<BlockPos>comparingInt(BlockPos::getY).reversed());
-         for (BlockPos nPos : sortedNeighbors) {
-            BlockState existing = level.getBlockState(nPos);
-            if (!isConnectable(existing.getBlock())) {
-               continue;
-            }
-            BlockState updated = recompute(reader, nPos, existing, Set.of(), rand);
-            if (updated != existing) {
-               overlay.put(nPos, updated);
-               filtered.put(nPos, new CommandPlanner.Target(updated, null));
-            }
+      for (BlockPos pos : touched) {
+         BlockState updated = reader.getBlockState(pos);
+         if (updated != world.get(pos)) {
+            filtered.put(pos, new CommandPlanner.Target(updated, null));
          }
       }
    }
 
-   private static boolean isConnectable(Block block) {
+   private static void enqueueExisting(
+      WorldView world, VirtualLevelReader reader, Map<BlockPos, CommandPlanner.Target> planned, BlockPos changed,
+      PriorityQueue<BlockPos> queue, Set<BlockPos> queued
+   ) {
+      for (Direction dir : Direction.values()) {
+         BlockPos next = changed.relative(dir);
+         if (!planned.containsKey(next)
+            && world.isLoaded(next)
+            && isConnectable(reader.getBlockState(next).getBlock())
+            && queued.add(next)) {
+            queue.add(next);
+         }
+      }
+   }
+
+   /** The world with planned blocks laid over it. */
+   public static VirtualLevelReader reader(WorldView world, Map<BlockPos, BlockState> overlay) {
+      return new VirtualLevelReader(world, overlay);
+   }
+
+   public static boolean isConnectable(Block block) {
       return block instanceof FenceBlock
          || block instanceof WallBlock
          || block instanceof IronBarsBlock
@@ -171,7 +211,7 @@ public final class AutoConnector {
    }
 
    private static BlockState recompute(
-      VirtualLevelReader reader, BlockPos pos, BlockState state, Set<String> explicit, RandomSource rand
+      VirtualLevelReader reader, BlockPos pos, BlockState state, BlockState authored, Set<String> explicit, RandomSource rand
    ) {
       Block block = state.getBlock();
       if (!isConnectable(block)) {
@@ -202,10 +242,10 @@ public final class AutoConnector {
          }
       }
 
-      if (explicit != null && !explicit.isEmpty()) {
-         for (Property<?> p : state.getProperties()) {
+      if (authored != null && explicit != null && !explicit.isEmpty()) {
+         for (Property<?> p : authored.getProperties()) {
             if (explicit.contains(p.getName())) {
-               current = copyProp(state, current, p);
+               current = copyProp(authored, current, p);
             }
          }
       }
@@ -217,12 +257,14 @@ public final class AutoConnector {
       return to.hasProperty(prop) ? to.setValue(prop, from.getValue(prop)) : to;
    }
 
-   private static final class VirtualLevelReader implements LevelReader {
+   public static final class VirtualLevelReader implements LevelReader {
+      private final WorldView world;
       private final Level delegate;
       private final Map<BlockPos, BlockState> overlay;
 
-      VirtualLevelReader(Level delegate, Map<BlockPos, BlockState> overlay) {
-         this.delegate = delegate;
+      VirtualLevelReader(WorldView world, Map<BlockPos, BlockState> overlay) {
+         this.world = world;
+         this.delegate = world.level();
          this.overlay = overlay;
       }
 
@@ -232,37 +274,27 @@ public final class AutoConnector {
          if (s != null) {
             return s;
          }
-         if (this.delegate.isInWorldBounds(pos) && this.delegate.hasChunkAt(pos)) {
-            return this.delegate.getBlockState(pos);
-         }
-         return Blocks.AIR.defaultBlockState();
+         return this.world.isLoaded(pos) ? this.world.get(pos) : Blocks.AIR.defaultBlockState();
       }
 
       @Override
       public FluidState getFluidState(BlockPos pos) {
-         BlockState s = this.overlay.get(pos);
-         if (s != null) {
-            return s.getFluidState();
-         }
-         if (this.delegate.isInWorldBounds(pos) && this.delegate.hasChunkAt(pos)) {
-            return this.delegate.getFluidState(pos);
-         }
-         return Fluids.EMPTY.defaultFluidState();
+         return this.getBlockState(pos).getFluidState();
       }
 
       @Override
       public BlockEntity getBlockEntity(BlockPos pos) {
-         return this.delegate.getBlockEntity(pos);
+         return this.delegate == null ? null : this.delegate.getBlockEntity(pos);
       }
 
       @Override
       public int getHeight() {
-         return this.delegate.getHeight();
+         return this.delegate == null ? 384 : this.delegate.getHeight();
       }
 
       @Override
       public int getMinY() {
-         return this.delegate.getMinY();
+         return this.delegate == null ? -64 : this.delegate.getMinY();
       }
 
       @Override

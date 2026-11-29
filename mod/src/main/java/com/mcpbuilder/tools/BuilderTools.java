@@ -8,6 +8,11 @@ import com.mcpbuilder.client.BuildQueue;
 import com.mcpbuilder.mcp.McpHttpServer;
 import com.mcpbuilder.mcp.Tool;
 import com.mcpbuilder.mcp.ToolException;
+import com.mcpbuilder.walk.Passage;
+import com.mcpbuilder.walk.ProtectedAreas;
+import com.mcpbuilder.world.AutoConnector;
+import com.mcpbuilder.world.WalkWorld;
+import com.mcpbuilder.world.WorldView;
 import com.mcpbuilder.world.CommandPlanner;
 import com.mcpbuilder.world.Describe;
 import com.mcpbuilder.world.Orientation;
@@ -93,6 +98,14 @@ public final class BuilderTools {
       (place only the lower half / foot) and waterlogging when placing into water source blocks.
       Only chunks the player has loaded (render distance) can be read or built in.
 
+      Passages: before building anything with rooms or stairs, list the places that must be reachable.
+      Every build tool takes dry_run=true (nothing is changed; it returns the final block states, protected
+      area violations and, with walk={start, targets}, whether a virtual player gets there). After building,
+      run check_walkability again. A build with an unreachable target is not finished: fix the design; do
+      not delete a blocking block without knowing what it is for. Every stair step needs 3 cells above it
+      (the lowest 0.8 of the third: even a top slab there blocks). build_stairs keeps its headroom protected; use protect_area for
+      doorways and corridors.
+
       Compass frame: a blueprint layer is a top-down map. Row 0 is the NORTH edge and rows go south (+z);
       character 0 is the WEST edge and characters go east (+x). facing=north points up the map, south down,
       east right, west left. Design on this map; build tools accept an origin and a rotation, and the
@@ -114,6 +127,7 @@ public final class BuilderTools {
       build into air, grass, flowers, snow and water and never destroy existing structures).
       """;
    private final UndoHistory undo = new UndoHistory(Config.UNDO_HISTORY::getAsInt);
+   private ProtectedAreas protectedAreas;
 
    private BuilderTools() {
    }
@@ -139,6 +153,13 @@ public final class BuilderTools {
          "Let the server compute fence/wall/pane/stair shapes from neighbours (default true). false sends every property exactly."
       );
       JsonObject waterlogArg = Schema.bool("Waterlog waterloggable blocks placed into water source blocks (default true).");
+      JsonObject dryRunArg = Schema.bool("Plan only: change nothing, return final block states and checks (default false).");
+      JsonObject walkArg = Schema.anyObject(
+         "With dry_run: {start:[x,y,z], targets:[[x,y,z] | {name,pos}], allow_jump?, both_ways?} checked on the planned result."
+      );
+      JsonObject ignoreProtectedArg = Schema.bool("Build even into protected passage cells (default false).");
+      JsonObject strictArg = Schema.bool("Send connected shapes with the strict command mode when the server has it (default true).");
+      JsonObject listArg = Schema.integer("With dry_run: how many planned blocks to list (default 300, max 20000).");
       tools.add(
          new Tool(
             "get_player_info",
@@ -223,6 +244,11 @@ public final class BuilderTools {
                .prop("replace_filter", filterArg, false)
                .prop("auto_connect", connectArg, false)
                .prop("auto_waterlog", waterlogArg, false)
+               .prop("dry_run", dryRunArg, false)
+               .prop("walk", walkArg, false)
+               .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("strict", strictArg, false)
+               .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::placeBlocks)
          )
@@ -241,6 +267,11 @@ public final class BuilderTools {
                .prop("replace_filter", filterArg, false)
                .prop("auto_connect", connectArg, false)
                .prop("auto_waterlog", waterlogArg, false)
+               .prop("dry_run", dryRunArg, false)
+               .prop("walk", walkArg, false)
+               .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("strict", strictArg, false)
+               .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::fill)
          )
@@ -262,6 +293,11 @@ public final class BuilderTools {
                .prop("replace_filter", filterArg, false)
                .prop("auto_connect", connectArg, false)
                .prop("auto_waterlog", waterlogArg, false)
+               .prop("dry_run", dryRunArg, false)
+               .prop("walk", walkArg, false)
+               .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("strict", strictArg, false)
+               .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::drawShape)
          )
@@ -282,6 +318,11 @@ public final class BuilderTools {
                .prop("replace_filter", filterArg, false)
                .prop("auto_connect", connectArg, false)
                .prop("auto_waterlog", waterlogArg, false)
+               .prop("dry_run", dryRunArg, false)
+               .prop("walk", walkArg, false)
+               .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("strict", strictArg, false)
+               .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::placeBlueprint)
          )
@@ -302,11 +343,17 @@ public final class BuilderTools {
                .prop("railing_sides", Schema.enumOf("Which sides get railings (default both).", "both", "left", "right"), false)
                .prop("landing", Schema.integer("Flat landing length at the top in blocks (0..8, default 0)."), false)
                .prop("clear_headroom", Schema.integer("Air blocks to clear above each step (0..6, default 3)."), false)
+               .prop("protect", Schema.bool("Keep the headroom free in later builds (default true)."), false)
                .prop("origin", originArg, false)
                .prop("rotation", rotationArg, false)
                .prop("replace_filter", filterArg, false)
                .prop("auto_connect", connectArg, false)
                .prop("auto_waterlog", waterlogArg, false)
+               .prop("dry_run", dryRunArg, false)
+               .prop("walk", walkArg, false)
+               .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("strict", strictArg, false)
+               .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildStairs(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
          )
@@ -332,6 +379,11 @@ public final class BuilderTools {
                .prop("replace_filter", filterArg, false)
                .prop("auto_connect", connectArg, false)
                .prop("auto_waterlog", waterlogArg, false)
+               .prop("dry_run", dryRunArg, false)
+               .prop("walk", walkArg, false)
+               .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("strict", strictArg, false)
+               .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildRoof(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
          )
@@ -359,6 +411,11 @@ public final class BuilderTools {
                .prop("replace_filter", filterArg, false)
                .prop("auto_connect", connectArg, false)
                .prop("auto_waterlog", waterlogArg, false)
+               .prop("dry_run", dryRunArg, false)
+               .prop("walk", walkArg, false)
+               .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("strict", strictArg, false)
+               .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildFence(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
          )
@@ -397,6 +454,40 @@ public final class BuilderTools {
                .prop("list", Schema.bool("Only list the undo history."), false)
                .build(),
             args -> this.undo(new Args(args))
+         )
+      );
+      tools.add(
+         new Tool(
+            "check_walkability",
+            "A virtual player (0.6 x 1.8, real collision shapes, hand-operated doors and gates treated as open) tries to walk from start to every target and back. Unreachable targets come with the blocking blocks and reasons.",
+            Schema.object()
+               .prop("start", Schema.xyz("Feet position to start from, e.g. just outside the entrance."), true)
+               .prop("targets", Schema.array("Feet positions that must be reachable: [x,y,z] or {name, pos}.", new JsonObject()), true)
+               .prop("allow_jump", Schema.bool("Allow 1 block jumps (default false: normal passages must be walkable)."), false)
+               .prop("both_ways", Schema.bool("Also walk back from each target (default true)."), false)
+               .prop("max_fall", Schema.number("Largest drop in blocks (default 3)."), false)
+               .prop("margin", Schema.integer("Blocks searched around start and targets (default 6)."), false)
+               .prop("from", Schema.xyz("Optional explicit search box corner."), false)
+               .prop("to", Schema.xyz("Opposite corner."), false)
+               .prop("origin", originArg, false)
+               .prop("rotation", rotationArg, false)
+               .build(),
+            args -> this.checkWalkability(args)
+         )
+      );
+      tools.add(
+         new Tool(
+            "protect_area",
+            "Keep passage space free: later builds that would put a solid block there are refused. action=add (name, from, to), remove (name), list, clear. Saved per world and dimension.",
+            Schema.object()
+               .prop("action", Schema.enumOf("What to do (default list).", "add", "remove", "list", "clear"), false)
+               .prop("name", Schema.string("Zone name, e.g. 'front door' or 'hall corridor'."), false)
+               .prop("from", Schema.xyz("First corner."), false)
+               .prop("to", Schema.xyz("Opposite corner."), false)
+               .prop("origin", originArg, false)
+               .prop("rotation", rotationArg, false)
+               .build(),
+            args -> onClient(() -> this.protectArea(new Args(args)))
          )
       );
       if (Config.ALLOW_COMMANDS.getAsBoolean()) {
@@ -784,39 +875,268 @@ public final class BuilderTools {
       return o;
    }
 
+   /** What the client thread produced: either a queued job or a dry-run report awaiting its walk check. */
+   private record Planned(BuildQueue.Job job, JsonObject report, WalkChecks.Prepared walk) {
+   }
+
    private JsonElement build(JsonObject json, BuilderTools.Planner planner) throws Exception {
       Args args = new Args(json);
-      BuildQueue.Job job = onClient(() -> {
+      Planned planned = onClient(() -> {
          ClientLevel level = level();
-         requireCommand("setblock");
+         boolean dryRun = args.bool("dry_run", false);
+         if (!dryRun) {
+            requireCommand("setblock");
+         }
+
+         if (args.has("walk") && !dryRun) {
+            throw new ToolException("'walk' belongs to dry_run=true; after building use check_walkability.");
+         }
+
          BuilderTools.PlanOptions extra = new BuilderTools.PlanOptions();
          Map<BlockPos, CommandPlanner.Target> targets = planner.targets(args, level, extra);
          CommandPlanner.Options opt = new CommandPlanner.Options();
          opt.autoConnect = args.bool("auto_connect", true);
          opt.autoWaterlog = args.bool("auto_waterlog", true);
          opt.maxBlocks = Config.MAX_BLOCKS_PER_CALL.getAsInt();
+         opt.strict = args.bool("strict", true) && strictSupported();
          Predicate<BlockState> filter = args.has("replace_filter") ? this.replaceFilter(args.array("replace_filter")) : null;
          if (extra.extraFilter != null) {
             filter = filter == null ? extra.extraFilter : filter.and(extra.extraFilter);
          }
 
          opt.replaceFilter = filter;
-         CommandPlanner.Plan plan = CommandPlanner.plan(level, targets, opt);
-         if (plan.commands().stream().anyMatch(c -> c.startsWith("fill"))) {
+         WorldView world = WorldView.of(level);
+         CommandPlanner.Plan plan = CommandPlanner.plan(world, targets, opt);
+         if (!dryRun && plan.commands().stream().anyMatch(c -> c.startsWith("fill"))) {
             requireCommand("fill");
          }
 
          JsonObject info = plan.toJson();
+         info.addProperty("strict", opt.strict);
+         List<String> violations = this.violations(level, world, plan);
+         boolean ignoreProtected = args.bool("ignore_protected", false);
+
+         if (dryRun) {
+            info.addProperty("dry_run", true);
+            if (!violations.isEmpty()) {
+               JsonArray list = new JsonArray();
+               violations.stream().limit(30).forEach(list::add);
+               info.add("protected_violations", list);
+               info.addProperty("protected_violation_count", violations.size());
+            }
+
+            addChanges(info, plan, Math.max(0, Math.min(20000, args.integer("max_listed", 300))));
+            WalkChecks.Prepared walk = null;
+            if (args.has("walk")) {
+               Map<BlockPos, BlockState> overlay = new HashMap<>();
+               plan.toPlace().forEach((pos, target) -> overlay.put(pos, target.state()));
+               walk = WalkChecks.prepare(args.object("walk"), this.frame(args), world, overlay);
+            }
+
+            return new Planned(null, info, walk);
+         }
+
+         if (!violations.isEmpty() && !ignoreProtected) {
+            throw new ToolException(
+               "Nothing was built: " + violations.size() + " block(s) would close a protected passage.\n"
+                  + String.join("\n", violations.subList(0, Math.min(10, violations.size())))
+                  + "\nFix the design. Only if the passage really should change: protect_area action=remove, or ignore_protected=true."
+            );
+         }
+
+         int undoId = -1;
          if (!plan.previous().isEmpty()) {
-            int undoId = this.undo.push(extra.label, level.dimension(), plan.previous());
+            undoId = this.undo.push(extra.label, level.dimension(), plan.previous());
             if (undoId >= 0) {
                info.addProperty("undo_id", undoId);
             }
          }
 
-         return BuildQueue.enqueue(extra.label, plan.commands(), info);
+         if (extra.protect != null && args.bool("protect", true)) {
+            extra.protect.undoId = undoId;
+            this.areas().add(worldKey(level), extra.protect);
+            info.addProperty("protected_zone", extra.protect.name);
+         }
+
+         return new Planned(BuildQueue.enqueue(extra.label, plan.commands(), info), null, null);
       });
-      return waitFor(job, 100);
+
+      if (planned.job() != null) {
+         return waitFor(planned.job(), BUILD_WAIT_SECONDS);
+      }
+
+      if (planned.walk() != null) {
+         planned.report().add("walk", planned.walk().run());
+      }
+
+      return planned.report();
+   }
+
+   private static void addChanges(JsonObject info, CommandPlanner.Plan plan, int limit) {
+      JsonArray changes = new JsonArray();
+
+      for (Entry<BlockPos, CommandPlanner.Target> e : plan.toPlace().entrySet()) {
+         if (plan.previous().get(e.getKey()) == e.getValue().state()) {
+            continue;
+         }
+
+         if (changes.size() >= limit) {
+            info.addProperty("changes_truncated", plan.blocks() - limit);
+            break;
+         }
+
+         JsonArray row = new JsonArray();
+         row.add(e.getKey().getX());
+         row.add(e.getKey().getY());
+         row.add(e.getKey().getZ());
+         row.add(BlockStateParser.serialize(e.getValue().state()));
+         if (plan.neighbourUpdates().contains(e.getKey())) {
+            row.add("neighbour");
+         }
+
+         changes.add(row);
+      }
+
+      info.add("changes", changes);
+   }
+
+   /** Whether this server's setblock and fill commands accept the trailing "strict". */
+   private static boolean strictSupported() {
+      ClientPacketListener connection = mc().getConnection();
+      if (connection == null) {
+         return false;
+      }
+
+      return hasPath(connection.getCommands().getRoot(), "setblock", "pos", "block", "strict")
+         && hasPath(connection.getCommands().getRoot(), "fill", "from", "to", "block", "strict");
+   }
+
+   private static boolean hasPath(com.mojang.brigadier.tree.CommandNode<?> node, String... names) {
+      for (String name : names) {
+         node = node.getChild(name);
+         if (node == null) {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   private ProtectedAreas areas() {
+      if (this.protectedAreas == null) {
+         this.protectedAreas = new ProtectedAreas(mc().gameDirectory.toPath().resolve("config").resolve("mcpbuilder-protected.json"));
+      }
+
+      return this.protectedAreas;
+   }
+
+   private static String worldKey(ClientLevel level) {
+      Minecraft mc = mc();
+      String world = mc.getCurrentServer() != null
+         ? mc.getCurrentServer().ip
+         : mc.getSingleplayerServer() != null ? mc.getSingleplayerServer().getWorldData().getLevelName() : "unknown";
+      return world + "|" + level.dimension().identifier();
+   }
+
+   private List<String> violations(ClientLevel level, WorldView world, CommandPlanner.Plan plan) {
+      String key = worldKey(level);
+      if (this.areas().zones(key).isEmpty()) {
+         return List.of();
+      }
+
+      ProtectedAreas.Lookup lookup = this.areas().lookup(key);
+      Map<BlockPos, BlockState> overlay = new HashMap<>();
+      plan.toPlace().forEach((pos, target) -> overlay.put(pos, target.state()));
+      AutoConnector.VirtualLevelReader reader = AutoConnector.reader(world, overlay);
+      List<String> out = new ArrayList<>();
+
+      for (Entry<BlockPos, BlockState> e : overlay.entrySet()) {
+         BlockPos pos = e.getKey();
+         BlockState state = e.getValue();
+         if (plan.previous().get(pos) == state) {
+            continue;
+         }
+
+         double[][] boxes = WalkWorld.boxes(state, reader, pos);
+         ProtectedAreas.Need here = lookup.at(pos.getX(), pos.getY(), pos.getZ());
+         if (here != null && !Passage.allows(boxes, here.clear())) {
+            out.add(violation(pos, state, here.zone()));
+            continue;
+         }
+
+         // Fences and walls are taller than their block and reach into the cell above.
+         ProtectedAreas.Need above = lookup.at(pos.getX(), pos.getY() + 1, pos.getZ());
+         if (above != null) {
+            double[][] spill = java.util.Arrays.stream(boxes)
+               .filter(b -> b[4] > 1.0001)
+               .map(b -> new double[]{b[0], 0, b[2], b[3], b[4] - 1, b[5]})
+               .toArray(double[][]::new);
+            if (!Passage.allows(spill, above.clear())) {
+               out.add(violation(pos, state, above.zone()));
+            }
+         }
+      }
+
+      java.util.Collections.sort(out);
+      return out;
+   }
+
+   private static String violation(BlockPos pos, BlockState state, String zone) {
+      return "[" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + "] "
+         + state.typeHolder().getRegisteredName() + " closes '" + zone + "'";
+   }
+
+   private JsonElement checkWalkability(JsonObject json) throws Exception {
+      WalkChecks.Prepared prepared = onClient(
+         () -> WalkChecks.prepare(json, this.frame(new Args(json)), WorldView.of(level()), Map.of())
+      );
+      return prepared.run();
+   }
+
+   private JsonElement protectArea(Args args) {
+      ClientLevel level = level();
+      String key = worldKey(level);
+      String action = args.string("action", "list");
+      JsonObject o = new JsonObject();
+      switch (action) {
+         case "add" -> {
+            BuilderTools.Frame frame = this.frame(args);
+            BlockPos a = frame.toWorld(args.pos("from"));
+            BlockPos b = frame.toWorld(args.pos("to"));
+            ProtectedAreas.Zone zone = ProtectedAreas.Zone.box(
+               args.string("name"), new int[]{a.getX(), a.getY(), a.getZ()}, new int[]{b.getX(), b.getY(), b.getZ()}
+            );
+            checkVolume(zone.size());
+            this.areas().add(key, zone);
+            o.addProperty("added", zone.name);
+         }
+         case "remove" -> o.addProperty("removed", this.areas().remove(key, args.string("name")));
+         case "clear" -> o.addProperty("removed", this.areas().clear(key));
+         case "list" -> {
+         }
+         default -> throw new ToolException("Unknown action: " + action);
+      }
+
+      JsonArray zones = new JsonArray();
+
+      for (ProtectedAreas.Zone zone : this.areas().zones(key)) {
+         JsonObject z = new JsonObject();
+         z.addProperty("name", zone.name);
+         z.addProperty("cells", zone.size());
+         if (zone.from != null) {
+            z.add("from", Describe.pos(new BlockPos(zone.from[0], zone.from[1], zone.from[2])));
+            z.add("to", Describe.pos(new BlockPos(zone.to[0], zone.to[1], zone.to[2])));
+         } else if (!zone.cells.isEmpty()) {
+            int[] c = zone.cells.get(0);
+            z.add("first_cell", Describe.pos(new BlockPos(c[0], c[1], c[2])));
+         }
+
+         zones.add(z);
+      }
+
+      o.add("zones", zones);
+      o.addProperty("world", key);
+      return o;
    }
 
    private static JsonElement waitFor(BuildQueue.Job job, int seconds) throws Exception {
@@ -1099,7 +1419,8 @@ public final class BuilderTools {
             JsonObject info = new JsonObject();
             info.addProperty("undo_of", entry.id());
             info.addProperty("restoring_blocks", entry.previous().size());
-            queued.add(BuildQueue.enqueue("undo " + entry.label(), CommandPlanner.restoreCommands(entry.previous()), info));
+            this.areas().removeByUndo(worldKey(level), entry.id());
+            queued.add(BuildQueue.enqueue("undo " + entry.label(), CommandPlanner.restoreCommands(entry.previous(), strictSupported()), info));
          }
 
          return queued;
@@ -1422,6 +1743,7 @@ public final class BuilderTools {
 
    static final class PlanOptions {
       Predicate<BlockState> extraFilter;
+      ProtectedAreas.Zone protect;
       String label = "build";
    }
 

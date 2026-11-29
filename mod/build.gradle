@@ -31,3 +31,18 @@ neoForge {
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
+
+// Offline checks against the real Minecraft block code: ./gradlew harness
+sourceSets {
+    harness {
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += output + compileClasspath + sourceSets.main.runtimeClasspath
+    }
+}
+
+tasks.register('harness', JavaExec) {
+    group = 'verification'
+    description = 'Runs connection, passage and walker checks without starting the game.'
+    classpath = sourceSets.harness.runtimeClasspath
+    mainClass = 'Harness'
+}

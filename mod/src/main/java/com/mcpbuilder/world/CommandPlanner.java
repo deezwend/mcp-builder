@@ -2,8 +2,10 @@ package com.mcpbuilder.world;
 
 import com.google.gson.JsonObject;
 import com.mcpbuilder.mcp.ToolException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -13,7 +15,8 @@ import java.util.Map.Entry;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.FallingBlock;
+import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
@@ -24,11 +27,12 @@ import net.minecraft.world.level.material.Fluids;
 public final class CommandPlanner {
    private static final int MAX_FILL_VOLUME = 32768;
    private static final int MAX_COMMAND_LENGTH = 256;
+   private static final int PHASE_CONNECTED = 3;
 
    private CommandPlanner() {
    }
 
-   public static CommandPlanner.Plan plan(Level level, Map<BlockPos, CommandPlanner.Target> wanted, CommandPlanner.Options opt) {
+   public static CommandPlanner.Plan plan(WorldView world, Map<BlockPos, CommandPlanner.Target> wanted, CommandPlanner.Options opt) {
       Map<BlockPos, CommandPlanner.Target> work = new LinkedHashMap<>(wanted);
       int addedParts = 0;
       if (opt.multipart) {
@@ -57,8 +61,8 @@ public final class CommandPlanner {
 
       for (Entry<BlockPos, CommandPlanner.Target> e : work.entrySet()) {
          BlockPos pos = e.getKey();
-         if (level.isInWorldBounds(pos) && level.hasChunkAt(pos)) {
-            BlockState existing = level.getBlockState(pos);
+         if (world.isLoaded(pos)) {
+            BlockState existing = world.get(pos);
             if (opt.replaceFilter != null && !opt.replaceFilter.test(existing)) {
                skippedFilter++;
             } else {
@@ -67,7 +71,7 @@ public final class CommandPlanner {
                   target = new CommandPlanner.Target(target.state(), null);
                }
 
-               if (opt.autoWaterlog && target.state().hasProperty(BlockStateProperties.WATERLOGGED) && level.getFluidState(pos).isSourceOfType(Fluids.WATER)) {
+               if (opt.autoWaterlog && target.state().hasProperty(BlockStateProperties.WATERLOGGED) && existing.getFluidState().isSourceOfType(Fluids.WATER)) {
                   target = new CommandPlanner.Target((BlockState)target.state().setValue(BlockStateProperties.WATERLOGGED, true), target.explicit())
                      .withProperty(BlockStateProperties.WATERLOGGED.getName());
                }
@@ -80,7 +84,8 @@ public final class CommandPlanner {
       }
 
       if (opt.autoConnect) {
-         AutoConnector.resolve(level, filtered, opt.replaceFilter == null);
+         // A replace filter limits which blocks get replaced; neighbours still have to connect to the new ones.
+         AutoConnector.resolve(world, filtered, true);
       }
 
       Map<BlockPos, BlockState> previous = new LinkedHashMap<>();
@@ -88,7 +93,7 @@ public final class CommandPlanner {
 
       for (Entry<BlockPos, CommandPlanner.Target> e : filtered.entrySet()) {
          BlockPos pos = e.getKey();
-         BlockState existing = level.getBlockState(pos);
+         BlockState existing = world.get(pos);
          CommandPlanner.Target target = e.getValue();
          if (matches(existing, target)) {
             unchanged++;
@@ -98,14 +103,67 @@ public final class CommandPlanner {
          }
       }
 
-      List<String> commands = toCommands(toPlace);
-      return new CommandPlanner.Plan(commands, previous, toPlace.size(), unchanged, skippedFilter, skippedUnloaded, addedParts);
+      int changed = toPlace.size();
+      Set<BlockPos> neighbourUpdates = new HashSet<>(toPlace.keySet());
+      neighbourUpdates.removeAll(work.keySet());
+      if (opt.strict) {
+         resendBesideChanges(world, filtered, previous, toPlace);
+      }
+
+      List<String> commands = toCommands(toPlace, opt.strict);
+      return new CommandPlanner.Plan(
+         commands, previous, changed, unchanged, skippedFilter, skippedUnloaded, addedParts, toPlace, neighbourUpdates
+      );
    }
 
-   public static List<String> restoreCommands(Map<BlockPos, BlockState> states) {
+   /**
+    * Ordinary commands run while the surroundings are half built, and each one recomputes the shapes next
+    * to it. A connected block that should not change can be left wrong by such a moment, and an authored
+    * value can be overwritten. So every connected block beside a change is sent again in the final strict
+    * pass. A wall also follows the wall above it, so the walls below are included as well.
+    */
+   private static void resendBesideChanges(
+      WorldView world, Map<BlockPos, CommandPlanner.Target> filtered, Map<BlockPos, BlockState> previous,
+      Map<BlockPos, CommandPlanner.Target> toPlace
+   ) {
+      Deque<BlockPos> open = new ArrayDeque<>();
+
+      for (BlockPos pos : toPlace.keySet()) {
+         for (Direction dir : Direction.values()) {
+            open.add(pos.relative(dir));
+         }
+      }
+
+      while (!open.isEmpty()) {
+         BlockPos pos = open.poll();
+         if (toPlace.containsKey(pos) || !world.isLoaded(pos)) {
+            continue;
+         }
+
+         BlockState existing = world.get(pos);
+         CommandPlanner.Target planned = filtered.get(pos);
+         CommandPlanner.Target target = planned != null ? planned : new CommandPlanner.Target(existing, null);
+         if (!AutoConnector.isConnectable(target.state().getBlock())) {
+            continue;
+         }
+
+         // A planned block that was left alone already matches; resend exactly what is there now.
+         if (planned != null) {
+            target = new CommandPlanner.Target(existing, null);
+         }
+
+         previous.put(pos, existing);
+         toPlace.put(pos, target);
+         if (target.state().getBlock() instanceof WallBlock) {
+            open.add(pos.below());
+         }
+      }
+   }
+
+   public static List<String> restoreCommands(Map<BlockPos, BlockState> states, boolean strict) {
       Map<BlockPos, CommandPlanner.Target> targets = new LinkedHashMap<>();
       states.forEach((pos, state) -> targets.put(pos, new CommandPlanner.Target(state, null)));
-      return toCommands(targets);
+      return toCommands(targets, strict);
    }
 
    private static boolean matches(BlockState existing, CommandPlanner.Target target) {
@@ -126,14 +184,21 @@ public final class CommandPlanner {
       return true;
    }
 
-   private static List<String> toCommands(Map<BlockPos, CommandPlanner.Target> targets) {
+   private static List<String> toCommands(Map<BlockPos, CommandPlanner.Target> targets, boolean strict) {
       Map<String, List<BlockPos>> groups = new LinkedHashMap<>();
       Map<String, Integer> phases = new LinkedHashMap<>();
 
       for (Entry<BlockPos, CommandPlanner.Target> e : targets.entrySet()) {
-         String s = Describe.stateString(e.getValue().state(), e.getValue().explicit());
+         BlockState state = e.getValue().state();
+         int phase = phase(state, strict);
+         // strict places the state exactly as written, so every property has to be spelled out.
+         String s = Describe.stateString(state, phase == PHASE_CONNECTED ? null : e.getValue().explicit());
+         if (phase == PHASE_CONNECTED) {
+            s += " strict";
+         }
+
          groups.computeIfAbsent(s, k -> new ArrayList<>()).add(e.getKey());
-         phases.putIfAbsent(s, phase(e.getValue().state()));
+         phases.putIfAbsent(s, phase);
       }
 
       List<CommandPlanner.Box> boxes = new ArrayList<>();
@@ -149,7 +214,7 @@ public final class CommandPlanner {
          String cmd = b.minX() == b.maxX() && b.minY() == b.maxY() && b.minZ() == b.maxZ()
             ? "setblock " + b.minX() + " " + b.minY() + " " + b.minZ() + " " + b.state()
             : "fill " + b.minX() + " " + b.minY() + " " + b.minZ() + " " + b.maxX() + " " + b.maxY() + " " + b.maxZ() + " " + b.state();
-         if (cmd.length() > 256) {
+         if (cmd.length() > MAX_COMMAND_LENGTH) {
             throw new ToolException("Block state is too long for a command (" + cmd.length() + " chars): " + b.state());
          }
 
@@ -159,9 +224,17 @@ public final class CommandPlanner {
       return commands;
    }
 
-   private static int phase(BlockState state) {
+   /**
+    * Send order: air (top down), solid, the rest, then connected shapes with strict so that nothing sent
+    * later can recompute them. Falling blocks come last because their support may be one of those.
+    */
+   private static int phase(BlockState state, boolean strict) {
       if (state.isAir()) {
          return 0;
+      } else if (strict && AutoConnector.isConnectable(state.getBlock())) {
+         return PHASE_CONNECTED;
+      } else if (strict && state.getBlock() instanceof FallingBlock) {
+         return 4;
       } else {
          return state.isSolid() ? 1 : 2;
       }
@@ -264,17 +337,24 @@ public final class CommandPlanner {
       public boolean autoWaterlog = true;
       public boolean autoConnect = true;
       public boolean multipart = true;
+      /** Send connected shapes with the strict setblock/fill mode. The server has to offer it. */
+      public boolean strict;
       public Predicate<BlockState> replaceFilter;
       public int maxBlocks = Integer.MAX_VALUE;
    }
 
    public record Plan(
-      List<String> commands, Map<BlockPos, BlockState> previous, int blocks, int unchanged, int skippedByFilter, int skippedUnloaded, int addedParts
+      List<String> commands, Map<BlockPos, BlockState> previous, int blocks, int unchanged, int skippedByFilter, int skippedUnloaded, int addedParts,
+      Map<BlockPos, CommandPlanner.Target> toPlace, Set<BlockPos> neighbourUpdates
    ) {
       public JsonObject toJson() {
          JsonObject o = new JsonObject();
          o.addProperty("blocks_to_change", this.blocks);
          o.addProperty("commands", this.commands.size());
+         if (!this.neighbourUpdates.isEmpty()) {
+            o.addProperty("neighbour_updates", this.neighbourUpdates.size());
+         }
+
          if (this.unchanged > 0) {
             o.addProperty("already_correct", this.unchanged);
          }

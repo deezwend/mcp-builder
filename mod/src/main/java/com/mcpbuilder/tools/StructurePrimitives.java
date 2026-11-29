@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcpbuilder.mcp.ToolException;
+import com.mcpbuilder.walk.ProtectedAreas;
 import com.mcpbuilder.world.CommandPlanner;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -175,7 +176,38 @@ final class StructurePrimitives {
 
       BuilderTools.checkVolume(local.size());
       extra.label = "build_stairs (" + steps + " steps " + dir.getSerializedName() + ")";
+      extra.protect = stairClearance(frame, start, dir, right, steps, width, landing, Math.min(clearHeadroom, 3));
       return toWorldMap(local, frame);
+   }
+
+   /**
+    * The cells a player needs above a flight: two full cells, and on the steps the lowest 0.8 of a third.
+    * The second half step is climbed while the body still overlaps the lower stair, so the head reaches 3.8.
+    */
+   private static ProtectedAreas.Zone stairClearance(
+      BuilderTools.Frame frame, BlockPos start, Direction dir, Direction right, int steps, int width, int landing, int clear
+   ) {
+      if (clear < 1) {
+         return null;
+      }
+
+      List<int[]> cells = new ArrayList<>();
+
+      for (int i = 0; i < steps + landing; i++) {
+         boolean onStep = i < steps;
+
+         for (int w = 0; w < width; w++) {
+            BlockPos p = start.relative(dir, i).relative(right, w).above(Math.min(i, steps - 1));
+
+            for (int k = 1; k <= (onStep ? clear : Math.min(clear, 2)); k++) {
+               BlockPos at = frame.toWorld(p.above(k));
+               cells.add(new int[]{at.getX(), at.getY(), at.getZ(), k == 3 ? 80 : 100});
+            }
+         }
+      }
+
+      BlockPos first = frame.toWorld(start);
+      return ProtectedAreas.Zone.cells("stairs " + first.getX() + " " + first.getY() + " " + first.getZ(), cells);
    }
 
    static Map<BlockPos, CommandPlanner.Target> buildRoof(
