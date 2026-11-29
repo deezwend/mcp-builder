@@ -1,6 +1,7 @@
 package com.mcpbuilder;
 
 import com.mcpbuilder.client.BuildQueue;
+import com.mcpbuilder.client.CleanCapture;
 import com.mcpbuilder.mcp.McpHttpServer;
 import com.mcpbuilder.tools.BuilderTools;
 import com.mojang.logging.LogUtils;
@@ -24,6 +25,7 @@ public class McpBuilder {
       modEventBus.addListener(this::onClientSetup);
       NeoForge.EVENT_BUS.addListener(BuildQueue::onClientTick);
       NeoForge.EVENT_BUS.addListener(BuildQueue::onSystemChat);
+      NeoForge.EVENT_BUS.addListener(CleanCapture::onAfterLevel);
    }
 
    private void onClientSetup(FMLClientSetupEvent event) {

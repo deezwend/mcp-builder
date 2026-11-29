@@ -87,6 +87,9 @@ Facing cheat sheet (more in blocks describe):
 - slabs: use type=top or double under fences, doors, torches, beds, or furniture (type=bottom leaves a 0.5 gap).
 - wall torches, ladders, wall signs: facing points AWAY from the supporting wall.
 - chests, furnaces, barrels: facing = where the front looks. Beds: foot -> head.
+Lighting: monsters spawn only where block light is 0. Never aim for a higher level or place lamps on
+a grid. Base light is hidden (flush froglight/glowstone, light under carpet); visible lanterns and
+torches are sparse decoration, at most about one per 60 floor blocks. check reports the real light.
 Only loaded chunks work.
 
 Connections and passages (mod 0.4.0+):
@@ -644,6 +647,8 @@ def summarize_job(obj: dict) -> str:
         lines.append("  errors:")
         for err in obj["errors"][:10]:
             lines.append(f"    - {err}")
+    if obj.get("door_fixes"):
+        lines.append(format_door_fixes(obj))
     if obj.get("gap_fixes"):
         lines.append(format_gap_fixes(obj))
     if obj.get("support_issues"):
@@ -684,13 +689,17 @@ def format_walk(report: dict) -> str:
         lines.append(head + f"BLOCKED: {r.get('problem')}; got as far as {r.get('closest_reached')}")
         for blocker in r.get("blockers") or []:
             lines.append(f"      {blocker.get('pos')} {blocker.get('block')}: {blocker.get('reason')}")
+    if report.get("open_drops"):
+        lines.append("unguarded drops a player can reach from the start (holes, open edges); add a floor or railing "
+                     "unless intended:")
+        lines += [f"  stand at {d.get('edge')}: falls {d.get('depth')} blocks" for d in report["open_drops"]]
     return "\n".join(lines)
 
 
 def format_issues(issues: list) -> str:
     if not issues:
         return "support: no problems found"
-    lines = ["support problems ('breaks' must be fixed; 'gap'/'floating' only if unintended):"]
+    lines = ["support problems ('breaks' must be fixed; 'see-through' beside glass almost always; 'gap'/'floating' if unintended):"]
     lines += [f"  {i.get('kind'):<8} {i.get('pos')} {i.get('block')}: {i.get('message')}" for i in issues]
     return "\n".join(lines)
 
@@ -702,12 +711,18 @@ def format_gap_fixes(report: dict) -> str:
     return "\n".join(lines)
 
 
+def format_door_fixes(report: dict) -> str:
+    return "double door hinges paired:\n" + "\n".join(f"  {line}" for line in report.get("door_fixes") or [])
+
+
 def format_dry_run(report: dict) -> str:
     lines = ["DRY RUN - nothing was changed"]
     for key in ("blocks_to_change", "neighbour_updates", "commands", "strict", "already_correct",
                 "skipped_by_replace_filter", "skipped_unloaded_or_out_of_world", "auto_added_parts"):
         if key in report:
             lines.append(f"  {key}: {report[key]}")
+    if report.get("door_fixes"):
+        lines.append(format_door_fixes(report))
     if report.get("gap_fixes"):
         lines.append(format_gap_fixes(report))
     if report.get("protected_violations"):
@@ -791,11 +806,20 @@ def cached_call(cache_key: str, tool: str, args: dict, refresh: bool = False):
 # --------------------------------------------------------------------------- #
 # blueprint helpers
 # --------------------------------------------------------------------------- #
+def _blueprint_chars():
+    """One character per palette entry: the usual set first, then accented and Greek letters."""
+    yield from CHARS
+    for code in range(0xC0, 0x3FF):
+        ch = chr(code)
+        if ch.isalpha() and ch.isprintable() and ch not in CHARS:
+            yield ch
+
+
 def blueprint_from_scan(scan: dict, name: str | None = None) -> dict:
-    idx_to_tok, tok_to_entry, width = palette_tokens(scan.get("palette") or [])
-    by_index = scan_index_map(scan)
-    palette = {}
-    used = set()
+    entries = scan.get("palette") or []
+    states = {int(e.get("index", i)): e.get("state") for i, e in enumerate(entries)}
+    pool = _blueprint_chars()
+    char_of: dict[int, str] = {}
     layers = []
     for rows in scan.get("layers") or []:
         out_rows = []
@@ -804,28 +828,22 @@ def blueprint_from_scan(scan: dict, name: str | None = None) -> dict:
             for tok in _row_tokens(row):
                 if tok == "?":
                     out.append("?")
-                    used.add("?")
                     continue
                 idx = int(tok)
-                t = idx_to_tok.get(idx)
-                if t is None:
-                    t = CHARS[0]
-                out.append(t)
-                used.add(t)
+                if idx not in char_of:
+                    ch = next(pool, None)
+                    if ch is None:
+                        raise ToolInput("Too many different block states for one blueprint; save a smaller region.")
+                    char_of[idx] = ch
+                out.append(char_of[idx])
             out_rows.append("".join(out))
         layers.append(out_rows)
-    for tok in used:
-        if tok == "?":
-            continue
-        entry = next((e for k, e in tok_to_entry.items() if k == tok), None)
-        if entry:
-            palette[tok] = entry.get("state")
     return {
         "format": "mcpbuilder-blueprint/1",
         "name": name or "blueprint",
         "origin": scan["origin"],
         "size": scan["size"],
-        "palette": palette,
+        "palette": {ch: states.get(idx) for idx, ch in char_of.items()},
         "layers": layers,
     }
 
@@ -1257,10 +1275,11 @@ def t_fill(args):
     return run_build_tool("fill", payload, args)
 
 
-def close_gaps_in_blocks(blocks: list, args) -> tuple[list, list[str]]:
-    """Half block repair among the blocks of one place call, so it also works with an older mod."""
-    if args.get("gap_fix") == "off":
-        return blocks, []
+def repair_blocks(blocks: list, args) -> tuple[list, list[str]]:
+    """Double door hinges and half block gaps among the blocks of one place call, so both also work with an
+    older mod. auto_connect=false keeps every property as written; gap_fix=off keeps the gaps."""
+    doors = args.get("auto_connect") is not False
+    gaps = args.get("gap_fix") != "off"
     grid, index = {}, {}
     for i, entry in enumerate(blocks):
         try:
@@ -1271,7 +1290,12 @@ def close_gaps_in_blocks(blocks: list, args) -> tuple[list, list[str]]:
         except (KeyError, TypeError, ValueError, IndexError):
             return blocks, []  # the mod reports the malformed entry
         grid[pos], index[pos] = state, i
-    fixed, notes = design.close_gaps(grid)
+    fixed, notes = dict(grid), []
+    if doors:
+        fixed, notes = design.pair_doors(fixed)
+    if gaps:
+        fixed, gap_notes = design.close_gaps(fixed)
+        notes += gap_notes
     out = list(blocks)
     for pos, state in fixed.items():
         if state != grid[pos]:
@@ -1284,12 +1308,12 @@ def t_place(args):
     blocks = args.get("blocks")
     if not isinstance(blocks, list) or not blocks:
         raise ToolInput("'blocks' must be a non-empty list of {pos,state} or [x,y,z,state].")
-    blocks, notes = close_gaps_in_blocks(blocks, args)
+    blocks, notes = repair_blocks(blocks, args)
     payload = {"blocks": blocks}
     payload.update(_build_common_args(args))
     text = run_build_tool("place_blocks", payload, args)
     if notes:
-        text += f"\ngaps closed before sending ({len(notes)}; gap_fix=off keeps them):\n" + "\n".join(
+        text += f"\nrepaired before sending ({len(notes)}):\n" + "\n".join(
             f"  - {n}" for n in notes[:15])
     return text
 
@@ -1367,8 +1391,24 @@ def t_support(args):
     return text
 
 
+def require_clean_screenshots() -> None:
+    """Older mods capture the finished frame, which can hold other players' chat messages."""
+    tools = http_rpc("tools/list", {}, timeout=15)
+    for tool in (tools or {}).get("tools") or []:
+        if tool.get("name") == "take_screenshot" and "include_gui" in ((tool.get("inputSchema") or {}).get("properties") or {}):
+            return
+    raise ToolInput(
+        "No picture was taken: the running mod would capture the interface, including the chat. Install MCP Builder "
+        "0.5.0 or newer. Only if the user explicitly accepts chat being in the picture, pass include_gui=true."
+    )
+
+
 def t_screenshot(args):
     payload = {}
+    if bool_arg(args, "include_gui", False):
+        payload["include_gui"] = True
+    else:
+        require_clean_screenshots()
     if args.get("max_width") is not None:
         payload["max_width"] = int_arg(args, "max_width", 1024, 128, 3840)
     if args.get("hide_gui") is not None:
@@ -1610,6 +1650,49 @@ def t_preview(args):
     return "\n".join(lines)
 
 
+def suggest_hidden_lights(dark: list, limit: int = 12) -> list:
+    """Few spots that together reach every dark cell: repeatedly the cell with the most dark cells close by.
+    Distance ignores walls, so check again after placing."""
+    remaining = {tuple(c) for c in dark}
+    spots = []
+    while remaining and len(spots) < limit:
+        pool = sorted(remaining)
+        step = max(1, len(pool) // 200)
+
+        def near(c):
+            return {o for o in remaining if abs(o[0] - c[0]) + abs(o[2] - c[2]) <= 9 and abs(o[1] - c[1]) <= 2}
+
+        best = max(pool[::step], key=lambda c: len(near(c)))
+        spots.append((list(best), len(near(best))))
+        remaining -= near(best)
+    return spots
+
+
+def format_light(report: dict) -> str:
+    floor = report.get("roofed_floor_cells", 0)
+    dark = report.get("dark_roofed_count", 0)
+    lamps = report.get("visible_lamps", 0)
+    lines = [f"light (read from the game): {dark} of {floor} roofed floor cells have block light 0 (spawnable); "
+             f"{report.get('dark_open_count', 0)} more are under open sky; {lamps} lanterns/torches in sight"]
+    if dark:
+        lines.append("  hide a light-15 source (flush in floor or ceiling, or under carpet) near these floor cells:")
+        lines += [f"    {pos} (covers about {count} dark cells)" for pos, count in
+                  suggest_hidden_lights(report.get("dark_roofed") or [])]
+    allowed = design.lamp_budget(report.get("floor_cells", floor))
+    if lamps > allowed:
+        lines.append(f"  too many visible lamps: {lamps}, decoration budget about {allowed}. Remove the extras and "
+                     "keep the base light hidden.")
+    return "\n".join(lines)
+
+
+def real_light(a, b) -> str | None:
+    """The game's own light for a region, or None when the running mod cannot tell."""
+    tools = http_rpc("tools/list", {}, timeout=15)
+    if "check_light" not in {t.get("name") for t in (tools or {}).get("tools") or []}:
+        return None
+    return format_light(mod_tool("check_light", {"from": a, "to": b}, timeout=90))
+
+
 def t_check(args):
     settle()
     a = pos_arg(args, "from")
@@ -1627,13 +1710,18 @@ def t_check(args):
     for x, y, z, state in scan_cells(scan):
         if state is not None:
             grid[(x - origin[0], y - origin[1], z - origin[2])] = state
-    problems = design.lint(grid, origin=tuple(origin), max_items=int_arg(args, "max_warnings", 30, 1, 100))
+    measured = real_light(a, b)
+    problems = design.lint(grid, origin=tuple(origin), max_items=int_arg(args, "max_warnings", 30, 1, 100),
+                           lighting=measured is None)
     lines = [f"check region origin={origin} size={scan['size']} (world coords)"]
     if problems:
         lines.append(f"warnings ({len(problems)}):")
         lines += [f"  - {p}" for p in problems]
     else:
-        lines.append("no problems found (stairs, slabs, fences, gates, doors, beds, supports, lighting checked)")
+        lines.append("no problems found (stairs, slabs, fences, gates, doors, beds, supports"
+                     + (", lighting estimated)" if measured is None else ")"))
+    if measured:
+        lines.append(measured)
 
     view = str(args.get("view") or "layers").strip().lower()
     if view not in ("layers", "cross_section_x", "cross_section_z", "both"):
@@ -1648,6 +1736,19 @@ def t_check(args):
     return "\n".join(lines)
 
 
+def scan_slices(a, b, limit: int):
+    """Boxes of at most `limit` blocks that together cover a..b."""
+    low = [min(a[i], b[i]) for i in range(3)]
+    high = [max(a[i], b[i]) for i in range(3)]
+    dx = min(high[0] - low[0] + 1, limit)
+    dz = min(high[2] - low[2] + 1, max(1, limit // dx))
+    dy = max(1, limit // (dx * dz))
+    for y in range(low[1], high[1] + 1, dy):
+        for z in range(low[2], high[2] + 1, dz):
+            for x in range(low[0], high[0] + 1, dx):
+                yield [x, y, z], [min(x + dx - 1, high[0]), min(y + dy - 1, high[1]), min(z + dz - 1, high[2])]
+
+
 def t_verify(args):
     settle()
     bp = load_blueprint(str(args["blueprint_file"])) if args.get("blueprint_file") else None
@@ -1655,29 +1756,28 @@ def t_verify(args):
         raise ToolInput("'blueprint_file' is required (use scan with save_blueprint first).")
     bp_origin = bp.get("origin")
     from_arg = pos_arg(args, "from", bp_origin)
-    size = bp.get("size")
-    if not from_arg or not size:
-        raise ToolInput("Blueprint has no origin/size; pass from/to explicitly.")
+    size = bp.get("size") or list(blueprint_stats(bp)[1:])
+    if not from_arg:
+        raise ToolInput("The blueprint has no origin; pass from=[x,y,z], the world position of its first character.")
     to_arg = pos_arg(args, "to", [from_arg[i] + int(size[i]) - 1 for i in range(3)])
-    scan = mod_tool(
-        "scan_region",
-        {"from": from_arg, "to": to_arg, "include_tags": False, "include_entities": False},
-        timeout=90,
-    )
-    by_index = scan_index_map(scan)
+    limit = int(load_mod_config().get("maxScanVolume") or 32768)
     actual = {}
-    for x, y, z, state in scan_cells(scan):
-        actual[(x, y, z)] = state
-    origin = bp_origin or from_arg
+    for low, high in scan_slices(from_arg, to_arg, limit):
+        scan = mod_tool("scan_region", {"from": low, "to": high, "include_tags": False, "include_entities": False},
+                        timeout=90)
+        for x, y, z, state in scan_cells(scan):
+            actual[(x, y, z)] = state
+    origin = from_arg
+    empty_is_air = bool_arg(args, "strict_empty", False)
     mismatches = []
     missing = different = extra = unloaded = skipped = 0
     for y, layer in enumerate(bp["layers"]):
         for z, row in enumerate(layer):
             for x, ch in enumerate(row):
-                if ch == " ":
+                if ch == " " and not empty_is_air:
                     skipped += 1
                     continue
-                expected = bp["palette"].get(ch)
+                expected = "minecraft:air" if ch == " " else bp["palette"].get(ch)
                 if expected is None:
                     continue
                 pos = (origin[0] + x, origin[1] + y, origin[2] + z)
@@ -1898,7 +1998,9 @@ TOOLS = [
             "direction": {"type": "string", "enum": ["north", "south", "east", "west"],
                           "description": "Direction you walk UP the staircase."},
             "steps": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Number of steps."},
-            "width": {"type": "integer", "minimum": 1, "maximum": 32, "default": 1},
+            "width": {"type": "integer", "minimum": 1, "maximum": 32, "default": 1,
+                      "description": "Grows to the RIGHT of the climbing direction (north->east, east->south, "
+                                     "south->west, west->north); start is the left-hand column."},
             "block": {"type": "string", "description": "Stair block id, e.g. minecraft:oak_stairs."},
             "support": {"type": "string", "enum": ["none", "solid", "inverted_stairs"], "default": "inverted_stairs"},
             "support_block": {"type": "string", "description": "Optional block for solid support/landing/curbs (auto-inferred if omitted)."},
@@ -2010,8 +2112,9 @@ TOOLS = [
     },
     {
         "name": "screenshot",
-        "description": "Capture the player's view as a PNG, or with camera={pos:[x,y,z], look_at:[x,y,z]} look from any point (the player does not move): use it to compare a build with a reference photo from the same angle.",
+        "description": "Capture the player's view as a PNG, or with camera={pos:[x,y,z], look_at:[x,y,z]} look from any point (the player does not move): use it to compare a build with a reference photo from the same angle. Shows only the world, never chat or menus (mod 0.5.0+).",
         "inputSchema": _schema({
+            "include_gui": {"type": "boolean", "default": False, "description": "Include the interface and therefore the chat. Only when the user asks."},
             "camera": {"type": "object", "description": "{pos:[x,y,z], look_at:[x,y,z] or yaw+pitch, wait_ticks?}. mod 0.4.0+"},
             "max_width": {"type": "integer", "minimum": 128, "maximum": 3840, "default": 1024},
             "hide_gui": {"type": "boolean", "default": False, "description": "Temporarily hide the HUD while capturing."},
@@ -2028,6 +2131,8 @@ TOOLS = [
             "blueprint_file": {"type": "string"},
             "from": XYZ, "to": XYZ,
             "fix": {"type": "boolean", "default": False},
+            "strict_empty": {"type": "boolean", "default": False,
+                             "description": "Treat blank cells as air, so blocks added there are reported too."},
             "wait_seconds": {"type": "integer", "default": 30, "maximum": 75},
             "chunk_blocks": {"type": "integer", "default": 4000},
         }, ["blueprint_file"]),
@@ -2067,7 +2172,7 @@ WALK_PROPS = {
     "targets": {"type": "array", "items": {}, "description": "Feet positions that must be reachable: [x,y,z] or {name,pos}."},
     "allow_jump": {"type": "boolean", "default": False, "description": "Normal passages should work without jumping."},
     "both_ways": {"type": "boolean", "default": True},
-    "max_fall": {"type": "number", "default": 3},
+    "max_fall": {"type": "number", "default": 1, "description": "Largest drop a route may use."},
     "margin": {"type": "integer", "default": 6, "description": "Blocks searched around start and targets."},
 }
 

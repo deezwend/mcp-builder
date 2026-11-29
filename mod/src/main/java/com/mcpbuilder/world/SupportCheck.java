@@ -11,6 +11,9 @@ import java.util.Map;
 import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.state.properties.DoorHingeSide;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.block.state.BlockState;
 
 /**
@@ -19,6 +22,7 @@ import net.minecraft.world.level.block.state.BlockState;
  * <ul>
  *   <li>breaks: the game says the block cannot stay there (error);</li>
  *   <li>gap: a visible slit between two blocks that should meet, in either direction, see GapRules (warning);</li>
+ *   <li>see-through: a closed in hole beside glass, see GlazingCheck (warning);</li>
  *   <li>floating: a group of blocks that touches nothing else, which may well be intentional (warning).</li>
  * </ul>
  */
@@ -65,6 +69,28 @@ public final class SupportCheck {
 
       List<Issue> out = new ArrayList<>(breaks);
       out.addAll(gaps);
+
+      int doors = 0;
+
+      for (BlockPos pos : solid) {
+         BlockState state = reader.getBlockState(pos);
+         if (doors < limit && state.getBlock() instanceof DoorBlock
+            && state.getValue(DoorBlock.HALF) == DoubleBlockHalf.LOWER) {
+            DoorHingeSide wanted = DoorRules.pairHinge(reader, pos);
+            if (wanted != null && state.getValue(DoorBlock.HINGE) != wanted) {
+               doors++;
+               out.add(issue("door", pos, state, "double door with swapped hinges: both leaves open into the middle. "
+                  + "This one needs hinge=" + wanted.getSerializedName() + " (both halves)."));
+            }
+         }
+      }
+
+      for (GlazingCheck.Hole hole : GlazingCheck.find(reader, solid, limit)) {
+         out.add(issue("see-through", hole.glass(), reader.getBlockState(hole.glass()),
+            "an enclosed opening beside this glass is not covered (about " + Math.round(hole.area() * 100) / 100.0
+               + " block of holes in " + hole.cells().size() + " cell(s)). Glaze the whole opening with full blocks around it, "
+               + "or keep the arch in front and set the glass one block behind it."));
+      }
       out.addAll(floating(world, reader, solid, limit));
       return out;
    }

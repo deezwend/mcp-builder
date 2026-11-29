@@ -67,6 +67,11 @@ final class FakeWorld implements WorldView {
       return plan;
    }
 
+   /** Puts blocks down exactly as written, upper door halves included: a world someone else built. */
+   void world(Map<BlockPos, CommandPlanner.Target> blocks) {
+      blocks.forEach((pos, target) -> this.blocks.put(pos, target.state()));
+   }
+
    void execute(CommandPlanner.Plan plan) {
       this.run(plan.commands());
    }

@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcpbuilder.Config;
 import com.mcpbuilder.client.BuildQueue;
+import com.mcpbuilder.client.CleanCapture;
 import com.mcpbuilder.client.FreeCamera;
 import com.mcpbuilder.mcp.McpHttpServer;
 import com.mcpbuilder.mcp.Tool;
@@ -14,6 +15,7 @@ import com.mcpbuilder.walk.ProtectedAreas;
 import com.mcpbuilder.world.AutoConnector;
 import com.mcpbuilder.world.Details;
 import com.mcpbuilder.world.GapRules;
+import com.mcpbuilder.world.LightSurvey;
 import com.mcpbuilder.world.SupportCheck;
 import com.mcpbuilder.world.WalkWorld;
 import com.mcpbuilder.world.WorldView;
@@ -98,6 +100,7 @@ public final class BuilderTools {
       Only write the properties you care about: auto_connect computes fence/wall/pane connections,
       stair corner shapes, and fence gate in_wall flags against both planned and existing neighbours
       before emitting commands. Properties you write are kept exactly.
+      Double doors: two doors side by side with the same facing get their hinges paired automatically (door_fixes).
       The tools handle automatically: the upper half of doors/tall plants and the head of beds
       (place only the lower half / foot) and waterlogging when placing into water source blocks.
       Only chunks the player has loaded (render distance) can be read or built in.
@@ -129,7 +132,13 @@ public final class BuilderTools {
       - chests, furnaces, barrels: facing = where the front looks. Beds: facing = foot -> head.
 
       Interior basics: rooms at least 5x5 inside with 3 blocks of ceiling height, a 1-2 block walkway from every
-      door, furniture against the walls, light level 8+ everywhere (a lantern or torch every ~6 blocks).
+      door, furniture against the walls.
+
+      Lighting: monsters spawn only where BLOCK LIGHT IS 0. Do not chase a higher level and do not place lamps
+      on a grid. Give the base light with hidden sources (a froglight or glowstone set flush into a ceiling or
+      floor, or under carpet): one light-15 source covers about 10 blocks around it. Visible lanterns and
+      torches are decoration: place them where a designer would (entrance, over some tables, one chandelier),
+      roughly one per 60 floor blocks at most. check_light reads the real light and counts visible lamps.
 
       Tags: '#minecraft:logs', '#minecraft:replaceable', '#minecraft:wooden_stairs' etc. can be used
       in search_blocks and in replace_filter (e.g. replace_filter ["#minecraft:replaceable"] to only
@@ -352,7 +361,7 @@ public final class BuilderTools {
                .prop("start", Schema.xyz("Bottom step position (local if origin is given)."), true)
                .prop("direction", Schema.enumOf("Direction you walk UP the staircase.", "north", "south", "east", "west"), true)
                .prop("steps", Schema.integer("Number of steps (1..64)."), true)
-               .prop("width", Schema.integer("Staircase width extending clockwise from direction (1..32, default 1)."), false)
+               .prop("width", Schema.integer("Width 1..32 (default 1). It grows to the right of the climbing direction (north->east, east->south, south->west, west->north)."), false)
                .prop("block", Schema.string("Stair block id, e.g. minecraft:oak_stairs."), true)
                .prop("support", Schema.enumOf("Underside support (default inverted_stairs).", "none", "solid", "inverted_stairs"), false)
                .prop("support_block", Schema.string("Block used for solid support, curbs, and landing (auto-inferred if omitted)."), false)
@@ -443,11 +452,12 @@ public final class BuilderTools {
       tools.add(
          new Tool(
             "take_screenshot",
-            "Capture a PNG of the player's view, or of a free camera={pos:[x,y,z], look_at:[x,y,z] (or yaw, pitch)}: the player does not move and nothing is sent to the server. Chunks must be loaded around the player.",
+            "Capture a PNG of the player's view, or of a free camera={pos:[x,y,z], look_at:[x,y,z] (or yaw, pitch)}: the player does not move and nothing is sent to the server. The picture shows only the world: no chat, menus, HUD or hand, unless include_gui=true. Chunks must be loaded around the player.",
             Schema.object()
                .prop("camera", Schema.anyObject("{pos, look_at | yaw+pitch, wait_ticks (default 30, 5..200)}"), false)
                .prop("max_width", Schema.integer("Resize image width down to at most this many pixels (128..3840, default 1024)."), false)
-               .prop("hide_gui", Schema.bool("Temporarily hide the HUD while taking the screenshot (default false)."), false)
+               .prop("include_gui", Schema.bool("Also capture the interface. It can show chat messages of other players; only set it when the user asks (default false)."), false)
+               .prop("hide_gui", Schema.bool("Only with include_gui: temporarily hide the HUD (default false)."), false)
                .prop("save", Schema.bool("Also save the PNG into Minecraft's screenshots directory (default false)."), false)
                .prop("save_path", Schema.string("Optional custom output path (implies save=true)."), false)
                .prop("include_image", Schema.bool("Include base64 PNG image content in the MCP response (default true)."), false)
@@ -516,14 +526,25 @@ public final class BuilderTools {
       );
       tools.add(
          new Tool(
+            "check_light",
+            "The real light in a box: floor cells where monsters could spawn (block light 0), split into roofed and open sky, plus how many lanterns and torches are in sight.",
+            Schema.object()
+               .prop("from", Schema.xyz("First corner."), true)
+               .prop("to", Schema.xyz("Opposite corner."), true)
+               .build(),
+            args -> onClient(() -> this.checkLight(new Args(args)))
+         )
+      );
+      tools.add(
+         new Tool(
             "check_walkability",
-            "A virtual player (0.6 x 1.8, real collision shapes, hand-operated doors and gates treated as open) tries to walk from start to every target and back. Unreachable targets come with the blocking blocks and reasons.",
+            "A virtual player (0.6 x 1.8, real collision shapes, hand-operated doors and gates treated as open) tries to walk from start to every target and back. Unreachable targets come with the blocking blocks and reasons. open_drops lists unguarded edges of 2+ blocks reachable from the start.",
             Schema.object()
                .prop("start", Schema.xyz("Feet position to start from, e.g. just outside the entrance."), true)
                .prop("targets", Schema.array("Feet positions that must be reachable: [x,y,z] or {name, pos}.", new JsonObject()), true)
                .prop("allow_jump", Schema.bool("Allow 1 block jumps (default false: normal passages must be walkable)."), false)
                .prop("both_ways", Schema.bool("Also walk back from each target (default true)."), false)
-               .prop("max_fall", Schema.number("Largest drop in blocks (default 3)."), false)
+               .prop("max_fall", Schema.number("Largest drop in blocks a route may use (default 1; raise only for intended jumps down)."), false)
                .prop("margin", Schema.integer("Blocks searched around start and targets (default 6)."), false)
                .prop("from", Schema.xyz("Optional explicit search box corner."), false)
                .prop("to", Schema.xyz("Opposite corner."), false)
@@ -1091,6 +1112,28 @@ public final class BuilderTools {
       return o;
    }
 
+   private JsonElement checkLight(Args args) {
+      ClientLevel level = level();
+      BlockPos a = args.pos("from");
+      BlockPos b = args.pos("to");
+      checkVolume((long)(Math.abs(a.getX() - b.getX()) + 1) * (Math.abs(a.getY() - b.getY()) + 1) * (Math.abs(a.getZ() - b.getZ()) + 1));
+      LightSurvey.Result result = LightSurvey.survey(
+         WorldView.of(level), a, b,
+         pos -> level.getBrightness(LightLayer.BLOCK, pos),
+         pos -> level.getBrightness(LightLayer.SKY, pos)
+      );
+      JsonObject o = new JsonObject();
+      o.addProperty("floor_cells", result.floorCells());
+      o.addProperty("roofed_floor_cells", result.coveredFloorCells());
+      o.addProperty("visible_lamps", result.visibleLamps());
+      o.addProperty("dark_roofed_count", result.darkRoofed().size());
+      o.addProperty("dark_open_count", result.darkOpen().size());
+      JsonArray dark = new JsonArray();
+      result.darkRoofed().stream().limit(1500).forEach(pos -> dark.add(Describe.pos(pos)));
+      o.add("dark_roofed", dark);
+      return o;
+   }
+
    private Map<BlockPos, CommandPlanner.Target> detail(Args args, ClientLevel level, BuilderTools.PlanOptions extra) {
       BuilderTools.Frame frame = this.frame(args);
       Direction outward = null;
@@ -1611,7 +1654,8 @@ public final class BuilderTools {
 
    private JsonElement takeScreenshot(Args args) throws Exception {
       int maxWidth = Math.max(128, Math.min(3840, args.integer("max_width", 1024)));
-      boolean hideGui = args.bool("hide_gui", false);
+      boolean includeGui = args.bool("include_gui", false);
+      boolean hideGui = includeGui && args.bool("hide_gui", false);
       boolean includeImage = args.bool("include_image", true);
       String savePathArg = args.has("save_path") ? args.string("save_path").trim() : null;
       boolean save = args.bool("save", false) || (savePathArg != null && !savePathArg.isEmpty());
@@ -1652,17 +1696,20 @@ public final class BuilderTools {
       }
 
       int ticks = waitTicks;
+      Runnable capture = () -> captureAndRestoreHud(mc, hudToggled, maxWidth, save, savePathArg, future);
+      // Without include_gui the picture is taken before anything but the world has been drawn.
+      Runnable take = includeGui ? capture : () -> CleanCapture.arm(capture);
       mc.execute(() -> {
          try {
             if (freeCamera.get() != null) {
                // Give the renderer time to draw the chunks seen from the new spot.
-               BuildQueue.scheduleAfterTicks(ticks, () -> captureAndRestoreHud(mc, hudToggled, maxWidth, save, savePathArg, future));
+               BuildQueue.scheduleAfterTicks(ticks, take);
             } else if (hideGui && mc.gui != null && mc.gui.hud != null && !mc.gui.hud.isHidden()) {
                mc.gui.hud.toggle();
                hudToggled.set(true);
-               BuildQueue.scheduleAfterTicks(2, () -> captureAndRestoreHud(mc, hudToggled, maxWidth, save, savePathArg, future));
+               BuildQueue.scheduleAfterTicks(2, take);
             } else {
-               captureAndRestoreHud(mc, hudToggled, maxWidth, save, savePathArg, future);
+               take.run();
             }
          } catch (Throwable t) {
             restoreHudIfToggled(mc, hudToggled);
@@ -1682,6 +1729,7 @@ public final class BuilderTools {
          throw new ToolException("Failed to capture screenshot: " + cause.getMessage());
       } finally {
          // The view goes back whatever happened.
+         CleanCapture.cancel();
          FreeCamera used = freeCamera.get();
          if (used != null) {
             mc.execute(() -> used.restore(mc));

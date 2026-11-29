@@ -16,12 +16,10 @@ import net.minecraft.world.phys.Vec3;
 public final class FreeCamera {
    private final Entity previousEntity;
    private final CameraType previousType;
-   private final boolean hidHud;
 
-   private FreeCamera(Entity previousEntity, CameraType previousType, boolean hidHud) {
+   private FreeCamera(Entity previousEntity, CameraType previousType) {
       this.previousEntity = previousEntity;
       this.previousType = previousType;
-      this.hidHud = hidHud;
    }
 
    public static FreeCamera place(Minecraft mc, ClientLevel level, Vec3 eye, float yaw, float pitch) {
@@ -35,11 +33,7 @@ public final class FreeCamera {
       marker.yo = marker.yOld = eye.y;
       marker.zo = marker.zOld = eye.z;
 
-      boolean hideHud = !mc.gui.hud.isHidden();
-      FreeCamera camera = new FreeCamera(mc.getCameraEntity(), mc.options.getCameraType(), hideHud);
-      if (hideHud) {
-         mc.gui.hud.toggle(); // also removes the hand from the picture
-      }
+      FreeCamera camera = new FreeCamera(mc.getCameraEntity(), mc.options.getCameraType());
 
       mc.options.setCameraType(CameraType.FIRST_PERSON);
       mc.setCameraEntity(marker);
@@ -48,10 +42,6 @@ public final class FreeCamera {
 
    /** Gives the view back. Safe to call after leaving the world. */
    public void restore(Minecraft mc) {
-      if (this.hidHud && mc.gui.hud.isHidden()) {
-         mc.gui.hud.toggle();
-      }
-
       mc.options.setCameraType(this.previousType);
       Entity back = this.previousEntity != null && !this.previousEntity.isRemoved() ? this.previousEntity : mc.player;
       if (back != null) {

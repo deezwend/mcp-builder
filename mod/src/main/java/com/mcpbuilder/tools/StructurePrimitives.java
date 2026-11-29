@@ -538,7 +538,7 @@ final class StructurePrimitives {
                BlockPos prev = segCells.get(k - 1);
                axis = c.getX() != prev.getX() ? 'X' : 'Z';
             }
-            boolean isPost = hasDistinctPosts && (cornerOrEnd || (postInterval > 0 && totalSteps % postInterval == 0));
+            boolean isPost = hasDistinctPosts && (cornerOrEnd || PostSpacing.isIntervalPost(k, segCells.size(), postInterval));
             long key = packXZ(c.getX(), c.getZ());
             Integer existingIdx = pathByXZ.get(key);
             if (existingIdx != null) {

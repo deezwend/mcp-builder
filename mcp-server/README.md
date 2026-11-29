@@ -88,6 +88,23 @@ Mod 0.4.0 kararı gerçek blok şekillerinden verir. Eski modda yalnızca sunucu
 temkinli kuralı çalışır; o da yalnızca `build` (`auto_fix` açıkken) ve `place` içinde, aynı çağrıdaki bloklar
 için geçerlidir.
 
+### Mod 0.5.0 ile gelenler
+
+- **Temiz ekran görüntüsü:** görüntü yalnızca dünyayı içerir; sohbet, menü, arayüz ve el yoktur. Daha eski
+  modda sunucu görüntü almayı reddeder, çünkü başka oyuncuların yazdıkları görüntüye girebilir.
+  `include_gui=true` yalnızca kullanıcı isterse verilir.
+- **Işık:** canavarlar yalnızca **blok ışığı 0** olan yerde doğar. `check` oyundaki gerçek ışığı okur, gizli
+  ışık için az sayıda nokta önerir ve fazla feneri bildirir (bütçe: 4 + her 60 zemin bloğuna 1).
+- **Camlı açıklık:** `support` ve inşa sonuçları, camın yanında dört yanı kapalı bir delik kalırsa
+  `see-through` olarak bildirir. Açık havaya çıkan boşluklar (korkuluk, camsız kemer) bildirilmez.
+- **Yürüyüş:** rota artık en fazla 1 blok düşer (eskiden 3). Başlangıçtan ulaşılabilen 2 blok ve üstü
+  korumasız boşluklar `unguarded drops` olarak listelenir.
+- `verify` büyük bölgeyi parçalar, boyutsuz dosyayı kabul eder; `strict_empty=true` boş hücreye eklenen bloğu
+  da bildirir. `scan save_blueprint` her zaman tek karakterli kod yazar.
+
+**Çift kapılar (0.5.1):** yan yana, aynı yöne bakan iki kapının menteşeleri kendiliğinden eşlenir
+(`door_fixes`), böylece açılınca kanatlar ortaya değil kasaya gider. `auto_connect=false` bunu kapatır.
+
 Merdiven kuralı: her basamağın üstünde 2 boş blok ve üçüncü bloğun alttaki 0,8'i gerekir. Üçüncü bloktaki
 **üst yarım blok bile engeldir**; üste kapalı tuzak kapısı engel değildir.
 

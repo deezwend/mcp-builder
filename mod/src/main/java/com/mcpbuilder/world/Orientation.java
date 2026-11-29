@@ -32,7 +32,8 @@ public final class Orientation {
             + "west slope facing=east. half=top = upside-down. As a chair the back rest is on the facing side. Leave shape out.";
       } else if (block instanceof DoorBlock) {
          return "facing = the direction you walk when going in through it. Place only the lower half; the upper half is added. "
-            + "Keep the cells in front of and behind the door free, 2 high.";
+            + "Keep the cells in front of and behind the door free, 2 high. Double doors: both face the same way; their hinges "
+            + "are paired automatically so they open against the frame (leave hinge out).";
       } else if (block instanceof TrapDoorBlock) {
          return "half=top = thin panel at the top of the block (tables, ledges), half=bottom at the bottom. open=true = vertical "
             + "panel on the side opposite to facing (facing=south stands against the north edge).";

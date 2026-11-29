@@ -219,7 +219,7 @@ INTERIOR RULES
 - Group items by function: bed + nightstand + chest; furnace + smoker + counter + barrels; sofa + table.
 - Floor material differs from the walls; add a carpet rug under seating groups.
 - Windows at 1-2 blocks above the floor, at least one per room.
-- Light level must be 8+ everywhere inside or mobs spawn (see lighting).""",
+- Monsters spawn only where block light is 0. Light rooms with a few hidden sources, not with rows of lamps (see lighting).""",
     "furniture": """\
 FURNITURE RECIPES (states written for a room whose wall is on the NORTH side; rotate facings for other walls)
 - Chair: oak_stairs[facing=north] (back rest on the north, sitter looks south). Table: oak_fence with
@@ -240,9 +240,12 @@ FURNITURE RECIPES (states written for a room whose wall is on the NORTH side; ro
 LIGHTING
 - Light sources: lantern/glowstone/sea_lantern/shroomlight/froglight/jack_o_lantern/campfire 15,
   torch/end_rod 14, soul lantern/soul torch 10, candles 3 per candle (needs lit=true).
-- Light drops by 1 per block walked; interior floor needs >= 8. Rule of thumb: one 15-light source every
-  6 blocks, hanging lanterns (lantern[hanging=true]) from the ceiling or a chain, wall torches on pillars.
-- Hide lights: glowstone/sea_lantern under carpet or behind trapdoors, shroomlight in ceilings.""",
+- Light drops by 1 per block walked. Monsters spawn only where BLOCK LIGHT IS 0, so one hidden light-15
+  source keeps roughly 10 blocks around it safe. Never place lamps on a grid or chase a level like 8.
+- Base light is hidden: a froglight/glowstone flush in the ceiling or floor, glowstone or sea_lantern under
+  carpet or behind trapdoors, shroomlight in ceilings.
+- Visible lanterns and torches are decoration with a purpose: the entrance, above a few tables, one
+  chandelier, a pair beside a fireplace. At most about one per 60 floor blocks; leave calm, empty ceiling.""",
     "materials": """\
 MATERIALS
 - 1 main material, 1-2 accents, 1 trim: e.g. spruce_planks walls, stripped_spruce_log frame, cobblestone
@@ -595,6 +598,60 @@ def close_gaps(grid: dict, origin=(0, 0, 0)) -> tuple[dict, list[str]]:
     return fixed, fixes
 
 
+_LEFT_OF = {"north": "west", "west": "south", "south": "east", "east": "north"}
+
+
+def door_hinge_findings(grid: dict) -> list[tuple]:
+    """(position, wanted hinge) for double doors whose hinges are swapped.
+
+    Same rule as the game: seen along facing, a door with a door on its left hinges on the right. Single doors,
+    runs of three and doors facing different ways are left alone."""
+    def door(p):
+        s = grid.get(p)
+        if s is None or is_air(s):
+            return None
+        ident, props = parse_state(s)
+        if family(ident) != "door" or props.get("facing") not in _LEFT_OF:
+            return None
+        return props
+
+    out = []
+    for p in sorted(grid):
+        props = door(p)
+        if props is None:
+            continue
+        facing, half = props["facing"], props.get("half", "lower")
+
+        def partner(q):
+            other = door(q)
+            return other is not None and other["facing"] == facing and other.get("half", "lower") == half
+
+        left = _LEFT_OF[facing]
+        has_left = partner(_add(p, DIRS[left]))
+        has_right = partner(_add(p, DIRS[OPPOSITE[left]]))
+        if has_left == has_right:
+            continue
+        toward = left if has_left else OPPOSITE[left]
+        if partner(_add(p, DIRS[toward], 2)):
+            continue
+        wanted = "right" if has_left else "left"
+        if props.get("hinge", "left") != wanted:
+            out.append((p, wanted))
+    return out
+
+
+def pair_doors(grid: dict, origin=(0, 0, 0)) -> tuple[dict, list[str]]:
+    ox, oy, oz = origin
+    fixed = dict(grid)
+    notes = []
+    for p, wanted in door_hinge_findings(grid):
+        ident, props = parse_state(grid[p])
+        props["hinge"] = wanted
+        fixed[p] = format_state(ident, props)
+        notes.append(f"double door at {[ox + p[0], oy + p[1], oz + p[2]]}: hinge -> {wanted}")
+    return fixed, notes
+
+
 def _perp_dirs(facing: str) -> tuple[str, str]:
     return ("north", "south") if facing in ("east", "west") else ("east", "west")
 
@@ -625,7 +682,8 @@ def _fence_gate_issue(grid: dict, p: tuple[int, int, int], facing: str) -> tuple
     return None
 
 
-def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int = 30) -> list[str]:
+def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int = 30,
+         lighting: bool = True) -> list[str]:
     """Find common build mistakes. Positions are reported in world coords (origin + local).
 
     Cells missing from the grid are unknown and never blamed. assume_air=True (blueprints) lets the
@@ -666,7 +724,8 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
                     above = grid.get(_add(p, DIRS["up"], k))
                     if above is not None and _hits_head(above, k):
                         note(f"stairs at {w(p)}: {above} is {k} block(s) above the step; stairs need 2 free "
-                             "blocks and the lowest 0.8 of a third one, or the player cannot get up.")
+                             "blocks and the lowest 0.8 of a third one, or the player cannot get up. (Roofs and domes "
+                             "built of stairs are not staircases; walk checks real routes.)")
                         break
 
         elif fam == "fence_gate" and facing in DIRS:
@@ -757,6 +816,9 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
                     hint = " (there is a block above: use hanging=true)" if above and not is_air(above) else ""
                     note(f"{n} at {w(p)} stands on air{hint}.")
 
+    for p, wanted in door_hinge_findings(grid):
+        note(f"double door at {w(p)} has swapped hinges, so both leaves open into the middle; use hinge={wanted}.")
+
     for kind, lower, upper, slab in gap_findings(grid):
         remedy = "make that slab type=double." if slab else "change it unless the slit is intended."
         if kind == "hover":
@@ -773,7 +835,8 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
                       f"{OPPOSITE[facing]}, so they face backwards. Every step of a staircase or roof slope faces "
                       f"the direction you climb: use facing={OPPOSITE[facing]} for this whole run.")
     del out[max_items:]
-    out += _dark_spots(grid, w, max(0, max_items - len(out)), assume_air)
+    if lighting:
+        out += _lighting_notes(grid, w, max(2, max_items - len(out)), assume_air)
     return out
 
 
@@ -839,6 +902,9 @@ def auto_fix(grid: dict, origin=(0, 0, 0), gaps: bool = True) -> tuple[dict, lis
                 new_props["hanging"] = "true"
                 fixed[p] = format_state(ident, new_props)
                 fixes.append(f"{n} at {w(p)}: changed hanging=false -> hanging=true")
+
+    fixed, door_notes = pair_doors(fixed, origin)
+    fixes += door_notes
 
     if gaps:
         # After the other repairs: a lantern switched to hanging must be judged as hanging.
@@ -1045,34 +1111,18 @@ def grid_to_blueprint(grid: dict, base_bp: dict | None = None) -> dict:
     return out
 
 
-def _dark_spots(grid: dict, w, budget: int, assume_air: bool) -> list[str]:
-    """Interior floor cells (air, solid floor, roof above) whose estimated block light is < 8."""
-    if budget <= 0 or not grid:
-        return []
-    if assume_air:
-        xs = [p[0] for p in grid]
-        ys = [p[1] for p in grid]
-        zs = [p[2] for p in grid]
-        if (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) * (max(zs) - min(zs) + 1) <= 400_000:
-            filled = dict(grid)
-            for x in range(min(xs), max(xs) + 1):
-                for y in range(min(ys), max(ys) + 1):
-                    for z in range(min(zs), max(zs) + 1):
-                        filled.setdefault((x, y, z), "minecraft:air")
-            grid = filled
-    roofed = {}
-    for (x, y, z), s in grid.items():
-        if blocks_light(s):
-            key = (x, z)
-            if key not in roofed or y > roofed[key]:
-                roofed[key] = y
-    level = {}
-    q = deque()
-    for p, s in grid.items():
-        lv = light_level(s)
-        if lv > 0:
-            level[p] = lv
-            q.append(p)
+def _is_visible_lamp(state: str | None) -> bool:
+    if state is None or is_air(state):
+        return False
+    ident, _props = parse_state(state)
+    n = _name(ident)
+    return n.endswith("torch") and "redstone" not in n or family(ident) == "lantern"
+
+
+def _spread(grid: dict, start, strength: int) -> dict:
+    """Cells one light source reaches with at least level 1, through everything that lets light pass."""
+    level = {start: strength}
+    q = deque([start])
     while q:
         p = q.popleft()
         lv = level[p] - 1
@@ -1086,24 +1136,85 @@ def _dark_spots(grid: dict, w, budget: int, assume_air: bool) -> list[str]:
             if level.get(n, 0) < lv:
                 level[n] = lv
                 q.append(n)
-    dark = []
+    return level
+
+
+def light_report(grid: dict, assume_air: bool = False) -> dict:
+    """Estimate from the blocks given: roofed floor cells, those without any block light, visible lamps,
+    and how many of the visible lamps could go without making a single cell dark.
+
+    Lights outside the grid are unknown, so a region check can only over-report darkness. The mod's
+    check_light reads the real light."""
+    if assume_air and grid:
+        xs, ys, zs = ([p[i] for p in grid] for i in range(3))
+        if (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) * (max(zs) - min(zs) + 1) <= 400_000:
+            filled = dict(grid)
+            for x in range(min(xs), max(xs) + 1):
+                for y in range(min(ys), max(ys) + 1):
+                    for z in range(min(zs), max(zs) + 1):
+                        filled.setdefault((x, y, z), "minecraft:air")
+            grid = filled
+    roofed = {}
+    for (x, y, z), s in grid.items():
+        if blocks_light(s):
+            key = (x, z)
+            if key not in roofed or y > roofed[key]:
+                roofed[key] = y
+    floor = []       # under a roof
+    outside = []     # under open sky: dark there too at night, so lamps lighting it are not spare
     for p, s in grid.items():
         if not is_air(s):
             continue
         below = grid.get(_add(p, DIRS["down"]))
         if below is None or not is_full_solid(below):
             continue
-        above_air = grid.get(_add(p, DIRS["up"]))
-        if above_air is not None and not is_air(above_air):
+        above = grid.get(_add(p, DIRS["up"]))
+        if above is not None and not is_air(above):
             continue
-        roof_y = roofed.get((p[0], p[2]))
-        if roof_y is None or roof_y <= p[1]:
-            continue
-        if level.get(p, 0) < 8:
-            dark.append(p)
-    if not dark:
+        roof = roofed.get((p[0], p[2]))
+        if roof is not None and roof > p[1]:
+            floor.append(p)
+        else:
+            outside.append(p)
+    floor_set = set(floor) | set(outside)
+    reach = {p: floor_set & _spread(grid, p, light_level(s)).keys() for p, s in grid.items() if light_level(s) > 0}
+    covered: dict = {}
+    for cells in reach.values():
+        for c in cells:
+            covered[c] = covered.get(c, 0) + 1
+    lamps = sorted(p for p, s in grid.items() if _is_visible_lamp(s))
+    # Drop lamps one by one, the least useful first, while every cell they light keeps another source.
+    spare = []
+    for p in sorted(lamps, key=lambda q: (len(reach.get(q, ())), q)):
+        cells = reach.get(p, set())
+        if all(covered[c] >= 2 for c in cells):
+            for c in cells:
+                covered[c] -= 1
+            spare.append(p)
+    return {"floor": len(floor), "outside": len(outside), "dark": sorted(c for c in floor if c not in covered),
+            "lamps": lamps, "spare": spare}
+
+
+def lamp_budget(floor_cells: int) -> int:
+    """Visible lamps that still read as decoration: a few, plus one per 60 floor blocks."""
+    return 4 + floor_cells // 60
+
+
+def _lighting_notes(grid: dict, w, budget: int, assume_air: bool) -> list[str]:
+    if budget <= 0 or not grid:
         return []
-    dark.sort()
-    sample = ", ".join(str(w(p)) for p in dark[:6])
-    return [f"{len(dark)} interior floor cell(s) have estimated light < 8 (mobs can spawn), e.g. {sample}. "
-            "Add a lantern/torch every ~6 blocks."][:budget]
+    report = light_report(grid, assume_air)
+    out = []
+    if report["dark"]:
+        sample = ", ".join(str(w(p)) for p in report["dark"][:6])
+        out.append(f"{len(report['dark'])} roofed floor cell(s) get no light from the checked blocks (monsters spawn "
+                   f"only at block light 0), e.g. {sample}. A few HIDDEN sources fix this; do not add rows of lanterns. "
+                   "Confirm with the real light (check in game) because lamps outside this region are not counted.")
+    area = report["floor"] + report["outside"]
+    allowed = lamp_budget(area)
+    if len(report["lamps"]) > allowed:
+        tip = (f" {len(report['spare'])} of them can be removed without creating a dark cell."
+               if report["spare"] else " Replace some with hidden light.")
+        out.append(f"too many visible lamps: {len(report['lamps'])} lanterns/torches for about {area} floor blocks "
+                   f"(decoration budget about {allowed}).{tip}")
+    return out[:budget]

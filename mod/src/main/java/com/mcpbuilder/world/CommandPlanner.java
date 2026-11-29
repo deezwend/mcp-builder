@@ -88,6 +88,8 @@ public final class CommandPlanner {
       // Before connecting: a wall beside a slab that turns double has to see the double slab.
       GapRules.Outcome gaps = GapRules.apply(world, filtered, opt.gapFix, opt.ownedByUs, opt.replaceFilter);
 
+      List<DoorRules.Fix> doors = opt.autoConnect ? DoorRules.apply(world, filtered) : List.of();
+
       if (opt.autoConnect) {
          // A replace filter limits which blocks get replaced; neighbours still have to connect to the new ones.
          AutoConnector.resolve(world, filtered, true);
@@ -117,7 +119,7 @@ public final class CommandPlanner {
 
       List<String> commands = toCommands(toPlace, opt.strict);
       return new CommandPlanner.Plan(
-         commands, previous, changed, unchanged, skippedFilter, skippedUnloaded, addedParts, toPlace, neighbourUpdates, gaps.fixes()
+         commands, previous, changed, unchanged, skippedFilter, skippedUnloaded, addedParts, toPlace, neighbourUpdates, gaps.fixes(), doors
       );
    }
 
@@ -354,7 +356,8 @@ public final class CommandPlanner {
 
    public record Plan(
       List<String> commands, Map<BlockPos, BlockState> previous, int blocks, int unchanged, int skippedByFilter, int skippedUnloaded, int addedParts,
-      Map<BlockPos, CommandPlanner.Target> toPlace, Set<BlockPos> neighbourUpdates, List<GapRules.Fix> gapFixes
+      Map<BlockPos, CommandPlanner.Target> toPlace, Set<BlockPos> neighbourUpdates, List<GapRules.Fix> gapFixes,
+      List<DoorRules.Fix> doorFixes
    ) {
       public JsonObject toJson() {
          JsonObject o = new JsonObject();
@@ -371,6 +374,15 @@ public final class CommandPlanner {
             });
             o.addProperty("gap_fix_count", this.gapFixes.size());
             o.add("gap_fixes", list);
+         }
+
+         if (!this.doorFixes.isEmpty()) {
+            JsonArray list = new JsonArray();
+            this.doorFixes.stream().limit(25).forEach(fix -> list.add(
+               "[" + fix.pos().getX() + ", " + fix.pos().getY() + ", " + fix.pos().getZ() + "] double door hinge -> "
+                  + fix.to().getSerializedName()
+            ));
+            o.add("door_fixes", list);
          }
 
          if (!this.neighbourUpdates.isEmpty()) {

@@ -47,7 +47,8 @@ public final class Walker {
 
    public static final class Settings {
       public boolean allowJump;
-      public double maxFall = 3.0;
+      /** A normal passage goes down by slabs or single blocks, never by falling. */
+      public double maxFall = 1.0;
       public int maxNodes = 600_000;
    }
 
@@ -216,6 +217,63 @@ public final class Walker {
 
    private static Key key(Node n) {
       return new Key(n.ix, n.iz, (int)Math.round(n.y * 16.0));
+   }
+
+   /** A place a walking player can fall from: standing at edge, one step on there are depth blocks of air. */
+   public record Drop(int x, int y, int z, double depth) {
+   }
+
+   /**
+    * Everywhere reachable from a start, the unguarded edges: spots where one more step falls at least
+    * minDepth blocks. A walk to a target can succeed right past such a hole, so it is reported separately.
+    * Edges within two blocks of each other are listed once.
+    */
+   public List<Drop> openDrops(int[] from, double minDepth, int limit) {
+      Node start = this.stand(from);
+      if (start == null) {
+         return List.of();
+      }
+
+      Deque<Node> open = new ArrayDeque<>();
+      Map<Key, Node> seen = new HashMap<>();
+      List<Drop> found = new ArrayList<>();
+      Map<Long, Blocker> ignored = new LinkedHashMap<>();
+      open.add(start);
+      seen.put(key(start), start);
+      int visited = 0;
+
+      while (!open.isEmpty() && ++visited <= this.settings.maxNodes && found.size() < limit) {
+         Node node = open.poll();
+
+         for (int[] move : MOVES) {
+            double x = (node.ix + move[0]) * GRID;
+            double z = (node.iz + move[1]) * GRID;
+            if (this.bounds.contains(x, node.y, z) && this.collision(x, node.y, z) == null && !this.canFloat(x, node.y, z)) {
+               Double floor = this.floorUnder(x, z, node.y, node.y - 24);
+               double depth = floor == null ? 24 : node.y - floor;
+               if (depth >= minDepth - EPS) {
+                  int[] feet = feet(node);
+                  if (found.stream().noneMatch(d -> Math.abs(d.x - feet[0]) + Math.abs(d.z - feet[2]) <= 2 && d.y == feet[1])) {
+                     found.add(new Drop(feet[0], feet[1], feet[2], depth));
+                  }
+               }
+            }
+
+            Node next = this.move(node, move[0], move[1], from, ignored);
+            if (next != null && seen.putIfAbsent(key(next), next) == null) {
+               open.add(next);
+            }
+         }
+
+         for (int direction : new int[]{1, -1}) {
+            Node next = this.climb(node, direction);
+            if (next != null && seen.putIfAbsent(key(next), next) == null) {
+               open.add(next);
+            }
+         }
+      }
+
+      return found;
    }
 
    /** Puts the player on the floor at a requested feet position, trying the middle of the block first. */

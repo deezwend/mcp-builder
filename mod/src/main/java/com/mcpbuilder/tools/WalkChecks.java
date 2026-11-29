@@ -43,6 +43,19 @@ final class WalkChecks {
          o.addProperty("all_reached", all);
          o.addProperty("jumping_allowed", this.settings.allowJump);
          o.add("results", results);
+         JsonArray drops = new JsonArray();
+
+         for (Walker.Drop drop : walker.openDrops(this.start, 2.0, 12)) {
+            JsonObject entry = new JsonObject();
+            entry.add("edge", xyz(new int[]{drop.x(), drop.y(), drop.z()}));
+            entry.addProperty("depth", Math.round(drop.depth() * 10) / 10.0);
+            drops.add(entry);
+         }
+
+         if (!drops.isEmpty()) {
+            o.add("open_drops", drops);
+         }
+
          return o;
       }
 
@@ -153,7 +166,7 @@ final class WalkChecks {
 
       Walker.Settings settings = new Walker.Settings();
       settings.allowJump = args.bool("allow_jump", false);
-      settings.maxFall = Math.max(0, Math.min(10, args.number("max_fall", 3)));
+      settings.maxFall = Math.max(0, Math.min(10, args.number("max_fall", 1)));
       return new Prepared(
          WalkWorld.capture(world, overlay, area), bounds, settings,
          new int[]{start.getX(), start.getY(), start.getZ()}, targets, args.bool("both_ways", true)

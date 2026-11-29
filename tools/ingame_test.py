@@ -130,6 +130,10 @@ def stairs_and_walk(origin):
 
 
 def photograph(name, eye, target):
+    shot = next(t for t in client._post("tools/list", {}, 15)["tools"] if t["name"] == "take_screenshot")
+    if "include_gui" not in shot["inputSchema"]["properties"]:
+        check("camera picture skipped: this mod would capture the chat (needs 0.5.0)", False)
+        return
     result = client._post("tools/call", {"name": "take_screenshot", "arguments": {
         "camera": {"pos": eye, "look_at": target, "wait_ticks": 60}, "max_width": 1280}}, 60)
     blocks = result.get("content") or []
