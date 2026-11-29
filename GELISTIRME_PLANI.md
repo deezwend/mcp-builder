@@ -50,7 +50,7 @@ Bu bölüm kod okumaya dayanıyor. Hiçbiri oyunda test edilmedi, mod da yeniden
 - `setblock` ve `fill` komutlarının `strict` seçeneğini bu sürümde dene. Uygunsa hesaplanan bloklar bu seçenekle gönderilsin ve gerekli komşu güncellemelerini mod üstlensin. Geri alma işlemi de aynı şekilde test edilsin.
 - Filtreli inşada mevcut komşuların bağlantılarını güncelle. Filtre, bloğun değiştirilmesini engellemeye devam etsin; yalnızca bağlantı durumu güncellensin.
 - Bir komşu değiştiğinde ondan etkilenen sonraki blokları da yeniden hesapla.
-- Merdiven denetimini 3 blok boşluğa çıkar ve tam olmayan blokların gerçek şeklini hesaba kat. Üçüncü blokta yalnızca gerçekten çarpılan şekiller hata sayılsın.
+- Merdiven denetimini 3 blok boşluğa çıkar ve tam olmayan blokların gerçek şeklini hesaba kat. Üçüncü blokta alttaki 0,8 boş olmalı: üst yarım blok bile engel, yalnızca üste kapalı tuzak kapısı gibi ince parçalar geçer.
 - Oyunda otomatik karşılaştırma yapan bir test alanı kur: düz hat, köşe, T birleşimi, üst üste duvar, iç ve dış köşe basamak, çit kapısı, dört yön.
 
 **Bitti sayılır:** test alanındaki tüm durumlarda kuru çalıştırma sonucu ile inşadan sonraki dünya aynı.

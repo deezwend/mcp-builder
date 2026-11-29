@@ -4,6 +4,7 @@ __pycache__/
 mod/build/
 mod/.gradle/
 mod/run/
+mod/logs/
 *.jar
 !mod/gradle/wrapper/gradle-wrapper.jar
 *.rar

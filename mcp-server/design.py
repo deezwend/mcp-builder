@@ -422,6 +422,21 @@ def _is_step(state: str | None) -> bool:
     return family(ident) == "stairs" and props.get("half", "bottom") == "bottom"
 
 
+def _hits_head(state: str, k: int) -> bool:
+    """Would this block, k cells above a stair step, stop a player? A name-based estimate for offline
+    previews; the walk tool checks real collision shapes."""
+    if is_air(state):
+        return False
+    if is_full_solid(state):
+        return True
+    ident, props = parse_state(state)
+    fam = family(ident)
+    if fam == "trapdoor":
+        # Closed at the top it only fills the cell above 0.8125.
+        return not (k == 3 and props.get("half") == "top" and props.get("open", "false") != "true")
+    return fam in ("slab", "stairs", "fence", "wall") or _name(ident).endswith(("_pane", "_bars"))
+
+
 def _is_fence_or_wall(state: str | None) -> bool:
     if state is None or is_air(state):
         return False
@@ -520,11 +535,11 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
                 note(f"stairs at {w(p)} faces {facing}, opposite to both neighbours in its row; "
                      f"use facing={OPPOSITE[facing]}.")
             if nxt_is_step or prv_is_step:
-                for k in (1, 2):
+                for k in (1, 2, 3):
                     above = grid.get(_add(p, DIRS["up"], k))
-                    if above is not None and is_full_solid(above):
-                        note(f"stairs at {w(p)}: {above} is {k} block(s) above the step; a walkable staircase "
-                             "needs 2 free blocks of headroom.")
+                    if above is not None and _hits_head(above, k):
+                        note(f"stairs at {w(p)}: {above} is {k} block(s) above the step; stairs need 2 free "
+                             "blocks and the lowest 0.8 of a third one, or the player cannot get up.")
                         break
 
         elif fam == "fence_gate" and facing in DIRS:

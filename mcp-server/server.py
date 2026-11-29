@@ -38,7 +38,7 @@ from pathlib import Path
 import design
 
 SERVER_NAME = "mcpbuilder-hermes"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PORT = 25590
 
@@ -87,6 +87,16 @@ Facing cheat sheet (more in blocks describe):
 - wall torches, ladders, wall signs: facing points AWAY from the supporting wall.
 - chests, furnaces, barrels: facing = where the front looks. Beds: foot -> head.
 Only loaded chunks work.
+
+Connections and passages (mod 0.4.0+):
+- Before building anything with rooms or stairs, write down the places that must be reachable.
+- dry_run=true on any build tool changes nothing: it returns the final block states,
+  protected-passage violations and, with walk={start, targets}, whether a player gets there.
+- After building, run walk (check_walkability). A build with an unreachable target is NOT
+  finished. Fix the design; never delete a blocking block without knowing what it is for.
+- A stair step needs two free cells above it and the lowest 0.8 of a third one. A top slab
+  in that third cell still blocks. stairs keeps its headroom protected; use protect for
+  doorways and corridors.
 """
 
 
@@ -626,7 +636,7 @@ def summarize_job(obj: dict) -> str:
     lines = [" ".join(bits)]
     for key in ("blocks_to_change", "commands", "already_correct",
                 "skipped_by_replace_filter", "skipped_unloaded_or_out_of_world",
-                "auto_added_parts", "undo_id"):
+                "auto_added_parts", "neighbour_updates", "protected_zone", "undo_id"):
         if key in obj:
             lines.append(f"  {key}: {obj[key]}")
     if obj.get("errors"):
@@ -651,8 +661,61 @@ def wait_job(wait_seconds: int, cancel: bool = False) -> dict:
     return mod_tool("build_status", args, timeout=max(30, args["wait_seconds"] + 30))
 
 
+def format_walk(report: dict) -> str:
+    results = report.get("results") or []
+    ok = report.get("all_reached")
+    lines = [
+        ("walk: every target reachable" if ok else "walk: NOT PASSABLE - the build is not finished")
+        + (" (jumping allowed)" if report.get("jumping_allowed") else "")
+    ]
+    for r in results:
+        head = f"  {r.get('target')} [{r.get('direction')}] {r.get('from')} -> {r.get('to')}: "
+        if r.get("reached"):
+            extra = "".join(
+                f", {label} {r[key]}" for key, label in (("jumps", "jumps"), ("biggest_drop", "drop")) if key in r
+            )
+            lines.append(head + "ok" + extra)
+            continue
+        lines.append(head + f"BLOCKED: {r.get('problem')}; got as far as {r.get('closest_reached')}")
+        for blocker in r.get("blockers") or []:
+            lines.append(f"      {blocker.get('pos')} {blocker.get('block')}: {blocker.get('reason')}")
+    return "\n".join(lines)
+
+
+def format_dry_run(report: dict) -> str:
+    lines = ["DRY RUN - nothing was changed"]
+    for key in ("blocks_to_change", "neighbour_updates", "commands", "strict", "already_correct",
+                "skipped_by_replace_filter", "skipped_unloaded_or_out_of_world", "auto_added_parts"):
+        if key in report:
+            lines.append(f"  {key}: {report[key]}")
+    if report.get("protected_violations"):
+        lines.append(f"  PROTECTED PASSAGE VIOLATIONS ({report.get('protected_violation_count')}):")
+        lines += [f"    {v}" for v in report["protected_violations"]]
+    changes = report.get("changes") or []
+    if changes:
+        lines.append("planned blocks (x y z state; 'neighbour' = existing block whose shape changes):")
+        lines += ["  " + " ".join(str(part) for part in row) for row in changes]
+        if report.get("changes_truncated"):
+            lines.append(f"  ... {report['changes_truncated']} more (raise max_listed)")
+    if report.get("walk"):
+        lines.append(format_walk(report["walk"]))
+    return "\n".join(lines)
+
+
+def walk_after_build(args) -> str:
+    """Run the walk request that came with a real build against the finished world."""
+    request = dict(args.get("walk") or {})
+    for key in ("origin", "rotation"):
+        if args.get(key) not in (None, ""):
+            request.setdefault(key, args[key])
+    time.sleep(1.0)  # the client applies the server's block updates a moment later
+    return format_walk(mod_tool("check_walkability", request, timeout=130))
+
+
 def finish_build(initial, wait_seconds: int) -> str:
     """initial is a build tool result; wait if still running; return text."""
+    if isinstance(initial, dict) and initial.get("dry_run"):
+        return format_dry_run(initial)
     if isinstance(initial, dict) and initial.get("state") == "running":
         st = wait_job(wait_seconds)
         if st.get("current") is not None:
@@ -1112,17 +1175,49 @@ def t_blocks(args):
     return "\n".join(lines)
 
 
+def require_new_mod(feature: str) -> None:
+    """Refuse features an older mod would silently ignore (dry_run would build for real)."""
+    tools = http_rpc("tools/list", {}, timeout=15)
+    names = {t.get("name") for t in (tools or {}).get("tools") or []}
+    if "check_walkability" not in names:
+        raise ToolInput(
+            f"{feature} needs MCP Builder mod 0.4.0 or newer, and the running game has an older one. "
+            "Nothing was sent. Close the game, replace the jar in the mods folder and start it again."
+        )
+
+
+NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect")
+
+
 def _build_common_args(args):
+    if args.get("dry_run") or args.get("walk"):
+        require_new_mod("dry_run / walk")
     out = {}
     for key in ("origin", "rotation"):
         if key in args and args[key] not in (None, ""):
             out[key] = args[key]
-    for key in ("replace_filter", "auto_connect", "auto_waterlog"):
+    for key in ("replace_filter", "auto_connect", "auto_waterlog") + NEW_MOD_ARGS:
         if key in args and args[key] is not None:
             out[key] = args[key]
     if "origin" in out:
         out["origin"] = pos_arg(args, "origin")
     return out
+
+
+def run_build_tool(mod_name: str, payload: dict, args) -> str:
+    """Send a build tool call; a walk request on a real build is checked after it finishes."""
+    real_walk = bool(args.get("walk")) and not args.get("dry_run")
+    if real_walk:
+        payload.pop("walk", None)
+    res = mod_tool(mod_name, payload, timeout=130)
+    if not args.get("dry_run"):
+        mark_mutation()
+    text = finish_build(res, int_arg(args, "wait_seconds", 45, 0, 75))
+    if real_walk:
+        if "still running" in text:
+            return text + "\nwalk not checked yet: wait with job, then call walk. The build is not finished."
+        text += "\n" + walk_after_build(args)
+    return text
 
 
 def t_fill(args):
@@ -1135,9 +1230,7 @@ def t_fill(args):
     if not payload["state"]:
         raise ToolInput("'state' is required, e.g. minecraft:stone_bricks.")
     payload.update(_build_common_args(args))
-    res = mod_tool("fill", payload, timeout=130)
-    mark_mutation()
-    return finish_build(res, int_arg(args, "wait_seconds", 45, 0, 75))
+    return run_build_tool("fill", payload, args)
 
 
 def t_place(args):
@@ -1146,15 +1239,13 @@ def t_place(args):
         raise ToolInput("'blocks' must be a non-empty list of {pos,state} or [x,y,z,state].")
     payload = {"blocks": blocks}
     payload.update(_build_common_args(args))
-    res = mod_tool("place_blocks", payload, timeout=130)
-    mark_mutation()
-    return finish_build(res, int_arg(args, "wait_seconds", 45, 0, 75))
+    return run_build_tool("place_blocks", payload, args)
 
 
 def _forward_build_tool(mod_name: str, args: dict, required_keys: tuple[str, ...]) -> str:
     payload = {}
     for k, v in args.items():
-        if k in ("wait_seconds", "origin", "rotation", "replace_filter", "auto_connect", "auto_waterlog"):
+        if k in ("wait_seconds", "origin", "rotation", "replace_filter", "auto_connect", "auto_waterlog") + NEW_MOD_ARGS:
             continue
         if v is not None:
             payload[k] = v
@@ -1162,9 +1253,7 @@ def _forward_build_tool(mod_name: str, args: dict, required_keys: tuple[str, ...
         if req not in payload or payload[req] in ("", None):
             raise ToolInput(f"'{req}' is required.")
     payload.update(_build_common_args(args))
-    res = mod_tool(mod_name, payload, timeout=130)
-    mark_mutation()
-    return finish_build(res, int_arg(args, "wait_seconds", 45, 0, 75))
+    return run_build_tool(mod_name, payload, args)
 
 
 def t_stairs(args):
@@ -1179,6 +1268,31 @@ def t_fence(args):
     if not args.get("points") and not (args.get("from") and args.get("to")):
         raise ToolInput("Provide either 'from' + 'to' or 'points'.")
     return _forward_build_tool("build_fence", args, ("block",))
+
+
+def t_walk(args):
+    require_new_mod("walk")
+    if not args.get("start") or not args.get("targets"):
+        raise ToolInput("'start' [x,y,z] and 'targets' [[x,y,z] or {name,pos}, ...] are required.")
+    settle()
+    payload = {k: v for k, v in args.items() if v is not None}
+    return format_walk(mod_tool("check_walkability", payload, timeout=130))
+
+
+def t_protect(args):
+    require_new_mod("protect")
+    payload = {k: v for k, v in args.items() if v is not None}
+    res = mod_tool("protect_area", payload, timeout=30)
+    lines = [f"protected passages in {res.get('world')}:"]
+    for key in ("added", "removed"):
+        if key in res:
+            lines.insert(0, f"{key}: {res[key]}")
+    for zone in res.get("zones") or []:
+        where = f"{zone.get('from')} .. {zone.get('to')}" if "from" in zone else f"around {zone.get('first_cell')}"
+        lines.append(f"  {zone.get('name')} ({zone.get('cells')} cells) {where}")
+    if not res.get("zones"):
+        lines.append("  (none)")
+    return "\n".join(lines)
 
 
 def t_screenshot(args):
@@ -1290,7 +1404,19 @@ def t_build(args):
         if len(fixes) > 15:
             fix_note += f"\n  ... {len(fixes) - 15} more"
 
-    common = {k: v for k, v in _build_common_args(args).items() if k not in ("origin", "rotation")}
+    common = {
+        k: v for k, v in _build_common_args(args).items() if k not in ("origin", "rotation", "walk")
+    }
+    if args.get("dry_run"):
+        # One call, so connections are planned across the whole blueprint.
+        if blocks > max_cells:
+            raise ToolInput(f"dry_run takes at most {max_cells} blocks at once; preview the build in parts.")
+        payload = {"origin": origin, "palette": bp["palette"], "layers": bp["layers"], "rotation": rotation}
+        payload.update(common)
+        if args.get("walk"):
+            payload["walk"] = args["walk"]
+        text = format_dry_run(mod_tool("place_blueprint", payload, timeout=130))
+        return f"blueprint {sx}x{sy}x{sz} ({blocks} blocks)\n{text}{fix_note}{blueprint_lint_text(bp, 8)}"
     if blocks <= max_cells and blocks <= chunk_limit:
         payload = {
             "origin": origin, "palette": bp["palette"], "layers": bp["layers"],
@@ -1300,9 +1426,14 @@ def t_build(args):
         res = mod_tool("place_blueprint", payload, timeout=130)
         text = finish_build(res, wait_seconds)
         mark_mutation()
+        if args.get("walk"):
+            text += ("\nwalk not checked yet: the build is still running." if "still running" in text
+                     else "\n" + walk_after_build(args))
         return f"blueprint {sx}x{sy}x{sz} ({blocks} blocks)\n{text}{fix_note}{blueprint_lint_text(bp, 8)}"
     text, done = build_tiles(bp, origin, rotation, chunk_limit, wait_seconds, extra_args=common)
     mark_mutation()
+    if args.get("walk"):
+        text += "\n" + (walk_after_build(args) if done else "walk not checked yet: finish the build, then call walk.")
     return (f"blueprint {sx}x{sy}x{sz} ({blocks} blocks, chunked at {chunk_limit})\n{text}"
             f"{fix_note}{blueprint_lint_text(bp, 8)}")
 
@@ -1853,6 +1984,47 @@ TOOLS = [
         "handler": t_job,
     },
 ]
+
+WALK_PROPS = {
+    "start": XYZ,
+    "targets": {"type": "array", "items": {}, "description": "Feet positions that must be reachable: [x,y,z] or {name,pos}."},
+    "allow_jump": {"type": "boolean", "default": False, "description": "Normal passages should work without jumping."},
+    "both_ways": {"type": "boolean", "default": True},
+    "max_fall": {"type": "number", "default": 3},
+    "margin": {"type": "integer", "default": 6, "description": "Blocks searched around start and targets."},
+}
+
+TOOLS += [
+    {
+        "name": "walk",
+        "description": "Can a player really get there? A virtual player (real collision shapes, doors and gates opened by hand) walks from start to every target and back. Reports the blocking blocks with positions and reasons. Run it after every build that has rooms or stairs.",
+        "inputSchema": _schema({**WALK_PROPS, "from": XYZ, "to": XYZ, "origin": XYZ, "rotation": ROT}, ["start", "targets"]),
+        "handler": t_walk,
+    },
+    {
+        "name": "protect",
+        "description": "Keep passage space free (doorway, corridor): later builds that would put a solid block there are refused. action=add (name, from, to), remove (name), list, clear. stairs protects its own headroom automatically.",
+        "inputSchema": _schema({
+            "action": {"type": "string", "enum": ["add", "remove", "list", "clear"], "default": "list"},
+            "name": {"type": "string"}, "from": XYZ, "to": XYZ, "origin": XYZ, "rotation": ROT,
+        }),
+        "handler": t_protect,
+    },
+]
+
+BUILD_CHECK_PROPS = {
+    "dry_run": {"type": "boolean", "default": False, "description": "Change nothing; return the final block states and checks."},
+    "walk": {"type": "object", "description": "{start:[x,y,z], targets:[...], allow_jump?}: checked on the plan (dry_run) or on the finished build. Coordinates use the same origin/rotation as the build."},
+    "ignore_protected": {"type": "boolean", "default": False},
+    "strict": {"type": "boolean", "default": True, "description": "Send connected shapes with the strict command mode."},
+    "max_listed": {"type": "integer", "default": 300, "description": "dry_run: how many planned blocks to list."},
+}
+for _tool in TOOLS:
+    if _tool["name"] in ("fill", "place", "stairs", "roof", "fence", "build"):
+        _tool["inputSchema"]["properties"].update(BUILD_CHECK_PROPS)
+    if _tool["name"] == "stairs":
+        _tool["inputSchema"]["properties"]["protect"] = {
+            "type": "boolean", "default": True, "description": "Keep the headroom free in later builds."}
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 
