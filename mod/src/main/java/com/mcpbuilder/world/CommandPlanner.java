@@ -1,5 +1,6 @@
 package com.mcpbuilder.world;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.mcpbuilder.mcp.ToolException;
 import java.util.ArrayDeque;
@@ -16,6 +17,7 @@ import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.FallingBlock;
+import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BedPart;
@@ -83,6 +85,9 @@ public final class CommandPlanner {
          }
       }
 
+      // Before connecting: a wall beside a slab that turns double has to see the double slab.
+      GapRules.Outcome gaps = GapRules.apply(world, filtered, opt.gapFix, opt.ownedByUs, opt.replaceFilter);
+
       if (opt.autoConnect) {
          // A replace filter limits which blocks get replaced; neighbours still have to connect to the new ones.
          AutoConnector.resolve(world, filtered, true);
@@ -112,7 +117,7 @@ public final class CommandPlanner {
 
       List<String> commands = toCommands(toPlace, opt.strict);
       return new CommandPlanner.Plan(
-         commands, previous, changed, unchanged, skippedFilter, skippedUnloaded, addedParts, toPlace, neighbourUpdates
+         commands, previous, changed, unchanged, skippedFilter, skippedUnloaded, addedParts, toPlace, neighbourUpdates, gaps.fixes()
       );
    }
 
@@ -339,18 +344,35 @@ public final class CommandPlanner {
       public boolean multipart = true;
       /** Send connected shapes with the strict setblock/fill mode. The server has to offer it. */
       public boolean strict;
+      /** Close the slits half blocks leave under and over things; see GapRules. */
+      public GapRules.Mode gapFix = GapRules.Mode.PLANNED;
+      /** Positions an earlier build of this session placed; their slabs may still be adjusted. */
+      public Predicate<BlockPos> ownedByUs = pos -> false;
       public Predicate<BlockState> replaceFilter;
       public int maxBlocks = Integer.MAX_VALUE;
    }
 
    public record Plan(
       List<String> commands, Map<BlockPos, BlockState> previous, int blocks, int unchanged, int skippedByFilter, int skippedUnloaded, int addedParts,
-      Map<BlockPos, CommandPlanner.Target> toPlace, Set<BlockPos> neighbourUpdates
+      Map<BlockPos, CommandPlanner.Target> toPlace, Set<BlockPos> neighbourUpdates, List<GapRules.Fix> gapFixes
    ) {
       public JsonObject toJson() {
          JsonObject o = new JsonObject();
          o.addProperty("blocks_to_change", this.blocks);
          o.addProperty("commands", this.commands.size());
+         if (!this.gapFixes.isEmpty()) {
+            JsonArray list = new JsonArray();
+            this.gapFixes.stream().limit(25).forEach(fix -> {
+               BlockPos p = fix.pos();
+               list.add("[" + p.getX() + ", " + p.getY() + ", " + p.getZ() + "] "
+                  + fix.from().typeHolder().getRegisteredName() + " " + fix.from().getValue(SlabBlock.TYPE).getSerializedName()
+                  + " -> double (" + (fix.kind() == GapRules.Kind.HOVER ? "something stood above a gap" : "gap under it")
+                  + (fix.existing() ? ", block was already there" : "") + ")");
+            });
+            o.addProperty("gap_fix_count", this.gapFixes.size());
+            o.add("gap_fixes", list);
+         }
+
          if (!this.neighbourUpdates.isEmpty()) {
             o.addProperty("neighbour_updates", this.neighbourUpdates.size());
          }

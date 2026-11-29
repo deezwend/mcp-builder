@@ -112,7 +112,9 @@ final class ShapeChecks {
 
    private static List<SupportCheck.Issue> issues(FakeWorld world, Object... posAndState) {
       Map<BlockPos, CommandPlanner.Target> wanted = FakeWorld.wanted(posAndState);
-      CommandPlanner.Plan plan = CommandPlanner.plan(world, wanted, FakeWorld.options(true));
+      CommandPlanner.Options options = FakeWorld.options(true);
+      options.gapFix = com.mcpbuilder.world.GapRules.Mode.OFF;
+      CommandPlanner.Plan plan = CommandPlanner.plan(world, wanted, options);
       Map<BlockPos, BlockState> overlay = new java.util.HashMap<>();
       plan.toPlace().forEach((pos, t) -> overlay.put(pos, t.state()));
       return SupportCheck.check(world, overlay, wanted.keySet(), 20);

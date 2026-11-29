@@ -67,6 +67,27 @@ inşa edeceği için sunucu bu istekleri eski moda hiç göndermez.
 | `screenshot(camera=...)` | Oyuncuyu oynatmadan istenen noktadan ve açıdan görüntü alır |
 | `strict` (varsayılan açık) | Sunucu destekliyorsa çit, duvar, cam, basamak ve kapı şekilleri `strict` ile en son gönderilir; sonraki komutlar bunları bozamaz |
 
+### Yarım blok boşlukları (`gap_fix`)
+
+İki yöndeki boşluk da denetlenir:
+
+- **Havada kalma:** sandık, çit, fener gibi bir şey alt yarım bloğun üstünde.
+- **Kısa kalma:** direk, zincir, kapı ya da asılı fener üst yarım bloğun altında.
+
+Kesin hata olan yerde ilgili yarım blok `double` yapılır ve sonuçta `gap_fixes` altında yazılır. Masa (zemin
+üstünde üst yarım blok), raf, tavan, merdiven basamağı, duvara takılı eşya gibi durumlara dokunulmaz. Emin
+olunamayanlar (tek blokluk korkuluk, tek tam küp, tuzak kapısı) yalnızca bildirilir.
+
+| Değer | Anlamı |
+|---|---|
+| `planned` (varsayılan) | Bu inşanın ve (mod 0.4.0'da) bu oturumdaki önceki inşaların yarım blokları |
+| `all` | Dünyada önceden duran yarım bloklar da (mod 0.4.0) |
+| `off` | Boşluk bilerek bırakıldı |
+
+Mod 0.4.0 kararı gerçek blok şekillerinden verir. Eski modda yalnızca sunucunun blok adına dayanan, daha
+temkinli kuralı çalışır; o da yalnızca `build` (`auto_fix` açıkken) ve `place` içinde, aynı çağrıdaki bloklar
+için geçerlidir.
+
 Merdiven kuralı: her basamağın üstünde 2 boş blok ve üçüncü bloğun alttaki 0,8'i gerekir. Üçüncü bloktaki
 **üst yarım blok bile engeldir**; üste kapalı tuzak kapısı engel değildir.
 

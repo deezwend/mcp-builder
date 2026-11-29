@@ -644,6 +644,8 @@ def summarize_job(obj: dict) -> str:
         lines.append("  errors:")
         for err in obj["errors"][:10]:
             lines.append(f"    - {err}")
+    if obj.get("gap_fixes"):
+        lines.append(format_gap_fixes(obj))
     if obj.get("support_issues"):
         lines.append(format_issues(obj["support_issues"]))
     if obj.get("note"):
@@ -693,12 +695,21 @@ def format_issues(issues: list) -> str:
     return "\n".join(lines)
 
 
+def format_gap_fixes(report: dict) -> str:
+    total = report.get("gap_fix_count", len(report.get("gap_fixes") or []))
+    lines = [f"gaps closed ({total} slab(s) made double; gap_fix=off keeps them):"]
+    lines += [f"  {line}" for line in report.get("gap_fixes") or []]
+    return "\n".join(lines)
+
+
 def format_dry_run(report: dict) -> str:
     lines = ["DRY RUN - nothing was changed"]
     for key in ("blocks_to_change", "neighbour_updates", "commands", "strict", "already_correct",
                 "skipped_by_replace_filter", "skipped_unloaded_or_out_of_world", "auto_added_parts"):
         if key in report:
             lines.append(f"  {key}: {report[key]}")
+    if report.get("gap_fixes"):
+        lines.append(format_gap_fixes(report))
     if report.get("protected_violations"):
         lines.append(f"  PROTECTED PASSAGE VIOLATIONS ({report.get('protected_violation_count')}):")
         lines += [f"    {v}" for v in report["protected_violations"]]
@@ -1199,7 +1210,7 @@ def require_new_mod(feature: str) -> None:
         )
 
 
-NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect")
+NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect", "gap_fix")
 
 
 def _build_common_args(args):
@@ -1246,13 +1257,41 @@ def t_fill(args):
     return run_build_tool("fill", payload, args)
 
 
+def close_gaps_in_blocks(blocks: list, args) -> tuple[list, list[str]]:
+    """Half block repair among the blocks of one place call, so it also works with an older mod."""
+    if args.get("gap_fix") == "off":
+        return blocks, []
+    grid, index = {}, {}
+    for i, entry in enumerate(blocks):
+        try:
+            if isinstance(entry, dict):
+                pos, state = tuple(int(v) for v in entry["pos"]), str(entry["state"])
+            else:
+                pos, state = tuple(int(v) for v in entry[:3]), str(entry[3])
+        except (KeyError, TypeError, ValueError, IndexError):
+            return blocks, []  # the mod reports the malformed entry
+        grid[pos], index[pos] = state, i
+    fixed, notes = design.close_gaps(grid)
+    out = list(blocks)
+    for pos, state in fixed.items():
+        if state != grid[pos]:
+            entry = out[index[pos]]
+            out[index[pos]] = {**entry, "state": state} if isinstance(entry, dict) else [*entry[:3], state]
+    return out, notes
+
+
 def t_place(args):
     blocks = args.get("blocks")
     if not isinstance(blocks, list) or not blocks:
         raise ToolInput("'blocks' must be a non-empty list of {pos,state} or [x,y,z,state].")
+    blocks, notes = close_gaps_in_blocks(blocks, args)
     payload = {"blocks": blocks}
     payload.update(_build_common_args(args))
-    return run_build_tool("place_blocks", payload, args)
+    text = run_build_tool("place_blocks", payload, args)
+    if notes:
+        text += f"\ngaps closed before sending ({len(notes)}; gap_fix=off keeps them):\n" + "\n".join(
+            f"  - {n}" for n in notes[:15])
+    return text
 
 
 def _forward_build_tool(mod_name: str, args: dict, required_keys: tuple[str, ...]) -> str:
@@ -1424,7 +1463,7 @@ def t_build(args):
     if bool_arg(args, "auto_fix", True):
         try:
             grid = design.blueprint_grid(bp["palette"], bp["layers"])
-            fixed_grid, fixes = design.auto_fix(grid)
+            fixed_grid, fixes = design.auto_fix(grid, gaps=args.get("gap_fix") != "off")
             if fixes:
                 bp = design.grid_to_blueprint(fixed_grid, bp)
         except ValueError:
@@ -2079,6 +2118,8 @@ BUILD_CHECK_PROPS = {
     "walk": {"type": "object", "description": "{start:[x,y,z], targets:[...], allow_jump?}: checked on the plan (dry_run) or on the finished build. Coordinates use the same origin/rotation as the build."},
     "ignore_protected": {"type": "boolean", "default": False},
     "strict": {"type": "boolean", "default": True, "description": "Send connected shapes with the strict command mode."},
+    "gap_fix": {"type": "string", "enum": ["planned", "all", "off"], "default": "planned",
+                "description": "Close half block slits by making slabs double: planned = this build, all = also slabs already in the world, off = slits are intended."},
     "max_listed": {"type": "integer", "default": 300, "description": "dry_run: how many planned blocks to list."},
 }
 for _tool in TOOLS:

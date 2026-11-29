@@ -13,6 +13,7 @@ import com.mcpbuilder.walk.Passage;
 import com.mcpbuilder.walk.ProtectedAreas;
 import com.mcpbuilder.world.AutoConnector;
 import com.mcpbuilder.world.Details;
+import com.mcpbuilder.world.GapRules;
 import com.mcpbuilder.world.SupportCheck;
 import com.mcpbuilder.world.WalkWorld;
 import com.mcpbuilder.world.WorldView;
@@ -101,6 +102,11 @@ public final class BuilderTools {
       (place only the lower half / foot) and waterlogging when placing into water source blocks.
       Only chunks the player has loaded (render distance) can be read or built in.
 
+      Half blocks: build tools close the slits slabs leave (something standing on a bottom slab, a pillar,
+      chain or hanging lantern under a top slab) by making that slab double, and list each change in
+      gap_fixes. Slabs that were in the world before this session are only reported (gap_fix="all" changes
+      them too). If a slit is intended, pass gap_fix="off".
+
       Passages: before building anything with rooms or stairs, list the places that must be reachable.
       Every build tool takes dry_run=true (nothing is changed; it returns the final block states, protected
       area violations and, with walk={start, targets}, whether a virtual player gets there). After building,
@@ -161,6 +167,10 @@ public final class BuilderTools {
          "With dry_run: {start:[x,y,z], targets:[[x,y,z] | {name,pos}], allow_jump?, both_ways?} checked on the planned result."
       );
       JsonObject ignoreProtectedArg = Schema.bool("Build even into protected passage cells (default false).");
+      JsonObject gapArg = Schema.enumOf(
+         "Close half block slits by making slabs double: planned (default; this build and earlier builds of this session), all (also slabs already in the world), off (the slits are intended).",
+         "planned", "all", "off"
+      );
       JsonObject strictArg = Schema.bool("Send connected shapes with the strict command mode when the server has it (default true).");
       JsonObject listArg = Schema.integer("With dry_run: how many planned blocks to list (default 300, max 20000).");
       tools.add(
@@ -251,6 +261,7 @@ public final class BuilderTools {
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
+               .prop("gap_fix", gapArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::placeBlocks)
@@ -274,6 +285,7 @@ public final class BuilderTools {
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
+               .prop("gap_fix", gapArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::fill)
@@ -300,6 +312,7 @@ public final class BuilderTools {
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
+               .prop("gap_fix", gapArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::drawShape)
@@ -325,6 +338,7 @@ public final class BuilderTools {
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
+               .prop("gap_fix", gapArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::placeBlueprint)
@@ -356,6 +370,7 @@ public final class BuilderTools {
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
+               .prop("gap_fix", gapArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildStairs(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
@@ -386,6 +401,7 @@ public final class BuilderTools {
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
+               .prop("gap_fix", gapArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildRoof(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
@@ -418,6 +434,7 @@ public final class BuilderTools {
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
+               .prop("gap_fix", gapArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildFence(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
@@ -480,6 +497,7 @@ public final class BuilderTools {
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
+               .prop("gap_fix", gapArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::detail)
@@ -945,6 +963,8 @@ public final class BuilderTools {
          }
 
          opt.replaceFilter = filter;
+         opt.gapFix = GapRules.Mode.parse(args.string("gap_fix", "planned"));
+         opt.ownedByUs = pos -> this.undo.placed(level.dimension(), pos);
          WorldView world = WorldView.of(level);
          CommandPlanner.Plan plan = CommandPlanner.plan(world, targets, opt);
          if (!dryRun && plan.commands().stream().anyMatch(c -> c.startsWith("fill"))) {

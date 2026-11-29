@@ -16,6 +16,11 @@ denenmedi**, çünkü yeni mod yüklenmeden denenemiyor.
 | 5 Şekil derleyici | tamam | öngörülen basamak şekilleri oyun koduyla aynı | bekliyor |
 | 6 Kamera, yapı denemesi | kod ve örnek yapı hazır | örnek salon sanal oyuncuyla gezildi | bekliyor |
 
+**30 Kasım 2026 ek:** Aşama 4'teki yarım blok maddesi ilk teslimde eksikti (yalnızca çit, duvar, kapı ve dik
+meşale için uyarı). Artık iki yöndeki boşluk gerçek şekillerle bulunup kesin olanlar düzeltiliyor
+(`GapRules.java`). Oyun dışında: oyundaki 101 yarım blok türü, 81 direk türü, zemine oturan 1192 blokluk tarama ve
+kafenin 4245 blokluk tasarımı sınandı. Oyun içinde henüz denenmedi.
+
 Aşama 6'nın "gerçek yapı" şartı henüz **tamamlanmadı**: örnek salon özgün bir tasarım. Gerçek bir yapı,
 referans fotoğrafları ve senin görsel onayın gerekiyor.
 

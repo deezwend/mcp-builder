@@ -468,6 +468,133 @@ def _needs_full_top_support(ident: str, props: dict) -> bool:
     return False
 
 
+# --------------------------------------------------------------------------- #
+# half block gaps. The mod (0.4.0+) decides this from real block shapes; this is the name based
+# version for previews and for games still running an older mod. When unsure it changes nothing.
+# --------------------------------------------------------------------------- #
+_FURNITURE_NAMES = {
+    "chest", "trapped_chest", "ender_chest", "barrel", "furnace", "smoker", "blast_furnace", "crafting_table",
+    "cartography_table", "fletching_table", "smithing_table", "loom", "bookshelf", "chiseled_bookshelf",
+    "note_block", "jukebox", "composter", "beehive", "bee_nest", "dispenser", "dropper", "crafter", "cake",
+    "lectern", "enchanting_table", "brewing_stand", "anvil", "chipped_anvil", "damaged_anvil", "stonecutter",
+    "grindstone", "cauldron", "water_cauldron", "lava_cauldron", "decorated_pot", "flower_pot", "bell",
+    "campfire", "soul_campfire", "hopper", "rail", "powered_rail", "detector_rail", "activator_rail",
+}
+
+
+def _hangs(ident: str, props: dict) -> bool:
+    if props.get("hanging") == "true":
+        return True
+    n = _name(ident)
+    return n.endswith("_hanging_sign") and not n.endswith("_wall_hanging_sign")
+
+
+def _post_kind(state: str | None) -> bool:
+    """Walls, fences, panes, bars, vertical chains and rods: the things a ceiling should sit on."""
+    if state is None or is_air(state):
+        return False
+    ident, props = parse_state(state)
+    n = _name(ident)
+    if family(ident) in ("fence", "wall", "pane") or n.endswith("_bars"):
+        return True
+    if n.endswith("chain"):
+        return props.get("axis", "y") == "y"
+    return n.endswith(("end_rod", "lightning_rod")) and props.get("facing", "up") in ("up", "down")
+
+
+def _is_building_cube(state: str | None) -> bool:
+    return is_full_solid(state) and _name(parse_state(state)[0]) not in _FURNITURE_NAMES
+
+
+def _is_column(grid: dict, p) -> bool:
+    """A full block whose four sides are known to be open. Cells the grid does not know count as filled."""
+    if not _is_building_cube(grid.get(p)):
+        return False
+    for side in ("north", "south", "east", "west"):
+        other = grid.get(_add(p, DIRS[side]))
+        if other is None or _is_building_cube(other):
+            return False
+    return True
+
+
+def _stands_on_floor(state: str) -> bool:
+    """A thing (not building material, not wall mounted, not hanging) that rests on the block below."""
+    ident, props = parse_state(state)
+    n = _name(ident)
+    fam = family(ident)
+    if fam in ("slab", "stairs", "trapdoor", "wall_attached") or _hangs(ident, props):
+        return False
+    if props.get("half") == "upper" or n in ("vine", "glow_lichen", "sculk_vein", "resin_clump", "fire", "soul_fire", "water", "lava"):
+        return False
+    if fam == "face_attached":
+        return props.get("face", "wall") == "floor"
+    if _needs_full_top_support(ident, props) or fam in ("pane", "rotation16"):
+        return True
+    if n in _FURNITURE_NAMES or n.endswith(("shulker_box", "_rail", "chain", "_bars", "_rod", "_skull", "_head", "_sign", "_banner")):
+        return True
+    return n in ("snow", "scaffolding", "turtle_egg", "sea_pickle", "torch", "soul_torch")
+
+
+def gap_findings(grid: dict) -> list[tuple]:
+    """(kind, lower, upper, fix_position or None) for every vertical pair that leaves a slit."""
+    out = []
+    for p, lower in grid.items():
+        q = _add(p, DIRS["up"])
+        upper = grid.get(q)
+        if upper is None or is_air(lower) or is_air(upper):
+            continue
+        l_id, l_props = parse_state(lower)
+        u_id, u_props = parse_state(upper)
+        # something hovering over a bottom slab
+        if family(l_id) == "slab" and l_props.get("type", "bottom") == "bottom":
+            if _stands_on_floor(upper):
+                out.append(("hover", p, q, p))
+            elif _is_building_cube(upper):
+                pillar = _is_column(grid, q) and _is_column(grid, _add(q, DIRS["up"]))
+                out.append(("hover", p, q, p if pillar else None))
+            continue
+        # something ending short of a top slab above it
+        if family(u_id) == "slab" and u_props.get("type", "bottom") == "top":
+            under = grid.get(_add(p, DIRS["down"]))
+            close = (_hangs(l_id, l_props)
+                     or (_name(l_id).endswith("chain") and l_props.get("axis", "y") == "y")
+                     or (family(l_id) == "door" and l_props.get("half") == "upper")
+                     or (_post_kind(lower) and (_post_kind(under) or (under is not None and _is_column(grid, _add(p, DIRS["down"])))))
+                     or (_is_column(grid, p) and _is_column(grid, _add(p, DIRS["down"]))))
+            if close:
+                out.append(("short", p, q, q))
+            elif _post_kind(lower) or family(l_id) == "fence_gate":
+                out.append(("short", p, q, None))
+    return sorted(out)
+
+
+def close_gaps(grid: dict, origin=(0, 0, 0)) -> tuple[dict, list[str]]:
+    """Make the slab of every certain slit double."""
+    ox, oy, oz = origin
+    fixed = dict(grid)
+    fixes: list[str] = []
+    for _ in range(4):
+        changed = False
+        for kind, lower, upper, slab in gap_findings(fixed):
+            if slab is None:
+                continue
+            ident, props = parse_state(fixed[slab])
+            if props.get("type") == "double":
+                continue
+            old = props.get("type", "bottom")
+            props["type"] = "double"
+            props.pop("waterlogged", None)
+            fixed[slab] = format_state(ident, props)
+            other = fixed[upper] if kind == "hover" else fixed[lower]
+            why = "stood above a gap on it" if kind == "hover" else "ended short under it"
+            fixes.append(f"slab at {[ox + slab[0], oy + slab[1], oz + slab[2]]}: type={old} -> double "
+                         f"({_name(parse_state(other)[0])} {why})")
+            changed = True
+        if not changed:
+            break
+    return fixed, fixes
+
+
 def _perp_dirs(facing: str) -> tuple[str, str]:
     return ("north", "south") if facing in ("east", "west") else ("east", "west")
 
@@ -630,13 +757,14 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
                     hint = " (there is a block above: use hanging=true)" if above and not is_air(above) else ""
                     note(f"{n} at {w(p)} stands on air{hint}.")
 
-        if _needs_full_top_support(ident, props):
-            below = grid.get(_add(p, DIRS["down"]))
-            if below is not None and not is_air(below):
-                b_id, b_props = parse_state(below)
-                if family(b_id) == "slab" and b_props.get("type", "bottom") == "bottom":
-                    note(f"{n} at {w(p)} sits on bottom slab ({below}) and floats 0.5 blocks in midair; "
-                         "use type=top or type=double on the slab below.")
+    for kind, lower, upper, slab in gap_findings(grid):
+        remedy = "make that slab type=double." if slab else "change it unless the slit is intended."
+        if kind == "hover":
+            note(f"{_name(parse_state(grid[upper])[0])} at {w(upper)} sits on bottom slab ({grid[lower]}) and floats "
+                 f"0.5 blocks in midair; {remedy}")
+        else:
+            note(f"{_name(parse_state(grid[lower])[0])} at {w(lower)} ends short of the top slab above it "
+                 f"({grid[upper]}), leaving a 0.5 block gap; {remedy}")
 
     for (facing, _y), cells in sorted(backwards.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         cells.sort()
@@ -652,7 +780,7 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
 # --------------------------------------------------------------------------- #
 # auto_fix + cross-section rendering + blueprint round-trip
 # --------------------------------------------------------------------------- #
-def auto_fix(grid: dict, origin=(0, 0, 0)) -> tuple[dict, list[str]]:
+def auto_fix(grid: dict, origin=(0, 0, 0), gaps: bool = True) -> tuple[dict, list[str]]:
     """Apply safe deterministic fixes to common orientation/support mistakes."""
     ox, oy, oz = origin
     fixed = dict(grid)
@@ -712,16 +840,10 @@ def auto_fix(grid: dict, origin=(0, 0, 0)) -> tuple[dict, list[str]]:
                 fixed[p] = format_state(ident, new_props)
                 fixes.append(f"{n} at {w(p)}: changed hanging=false -> hanging=true")
 
-        if _needs_full_top_support(ident, props):
-            below_pos = _add(p, DIRS["down"])
-            below = fixed.get(below_pos)
-            if below is not None and not is_air(below):
-                b_id, b_props = parse_state(below)
-                if family(b_id) == "slab" and b_props.get("type", "bottom") == "bottom":
-                    new_b_props = dict(b_props)
-                    new_b_props["type"] = "double"
-                    fixed[below_pos] = format_state(b_id, new_b_props)
-                    fixes.append(f"slab at {w(below_pos)} under {n}: type=bottom -> type=double")
+    if gaps:
+        # After the other repairs: a lantern switched to hanging must be judged as hanging.
+        fixed, gap_notes = close_gaps(fixed, origin)
+        fixes += gap_notes
 
     return fixed, fixes
 

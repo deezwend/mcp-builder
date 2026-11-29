@@ -11,26 +11,18 @@ import java.util.Map;
 import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.world.level.block.FenceBlock;
-import net.minecraft.world.level.block.FenceGateBlock;
-import net.minecraft.world.level.block.TorchBlock;
-import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
-import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
  * Support problems judged by the game's own rules and block shapes instead of block names.
  *
  * <ul>
  *   <li>breaks: the game says the block cannot stay there (error);</li>
- *   <li>gap: it should rest on the block below, but that block's top is lower, so it hovers (warning);</li>
+ *   <li>gap: a visible slit between two blocks that should meet, in either direction, see GapRules (warning);</li>
  *   <li>floating: a group of blocks that touches nothing else, which may well be intentional (warning).</li>
  * </ul>
  */
 public final class SupportCheck {
-   private static final double EPS = 1.0E-4;
-
    public record Issue(String kind, BlockPos pos, String block, String message) {
    }
 
@@ -60,16 +52,33 @@ public final class SupportCheck {
          BlockState state = reader.getBlockState(pos);
          if (breaks.size() < limit && !survives(state, reader, pos)) {
             breaks.add(issue("breaks", pos, state, "the game would not keep this block here (missing support)"));
-         } else if (gaps.size() < limit && hovers(state, reader, pos)) {
-            BlockState below = reader.getBlockState(pos.below());
-            gaps.add(issue("gap", pos, state, "hovers above " + name(below) + "; use a top or double slab, or a full block below"));
          }
+      }
+
+      for (GapRules.Finding finding : GapRules.find(reader, solid)) {
+         if (gaps.size() >= limit) {
+            break;
+         }
+
+         gaps.add(gapIssue(reader, finding));
       }
 
       List<Issue> out = new ArrayList<>(breaks);
       out.addAll(gaps);
       out.addAll(floating(world, reader, solid, limit));
       return out;
+   }
+
+   private static Issue gapIssue(AutoConnector.VirtualLevelReader reader, GapRules.Finding finding) {
+      BlockState lower = reader.getBlockState(finding.lower());
+      BlockState upper = reader.getBlockState(finding.upper());
+      String size = Math.round(finding.size() * 16) + "/16 block gap";
+      String remedy = finding.fixable()
+         ? " The slab at " + finding.fixPos().toShortString() + " can be made double (it was not part of this build: gap_fix=all, or place it)."
+         : " Not changed automatically; adjust the design if it is not meant.";
+      return finding.kind() == GapRules.Kind.HOVER
+         ? issue("gap", finding.upper(), upper, "hovers: " + size + " above " + name(lower) + "." + remedy)
+         : issue("gap", finding.lower(), lower, "ends short: " + size + " up to " + name(upper) + " above." + remedy);
    }
 
    private static boolean survives(BlockState state, AutoConnector.VirtualLevelReader reader, BlockPos pos) {
@@ -79,39 +88,6 @@ public final class SupportCheck {
          // A few blocks ask for light or tick data a planned world does not have.
          return true;
       }
-   }
-
-   /** Fences, walls, gates and floor torches over a block whose top sits well below them. */
-   private static boolean hovers(BlockState state, AutoConnector.VirtualLevelReader reader, BlockPos pos) {
-      boolean restsOnFloor = state.getBlock() instanceof FenceBlock
-         || state.getBlock() instanceof WallBlock
-         || state.getBlock() instanceof FenceGateBlock
-         || state.getBlock() instanceof TorchBlock && !state.getBlock().getDescriptionId().contains("wall");
-      if (!restsOnFloor) {
-         return false;
-      }
-
-      BlockPos under = pos.below();
-      BlockState below = reader.getBlockState(under);
-      if (below.isAir()) {
-         return false; // a fence over open air is a rail or a bracket; the floating check covers loose groups
-      }
-
-      VoxelShape shape = below.getCollisionShape(reader, under);
-      if (shape.isEmpty()) {
-         return false;
-      }
-
-      // The highest part of the block below that is under the middle of this cell.
-      double top = 0;
-
-      for (AABB box : shape.toAabbs()) {
-         if (box.minX < 0.5 + EPS && box.maxX > 0.5 - EPS && box.minZ < 0.5 + EPS && box.maxZ > 0.5 - EPS) {
-            top = Math.max(top, box.maxY);
-         }
-      }
-
-      return top > EPS && top < 1.0 - 0.07;
    }
 
    /** Groups of face-connected blocks with no neighbour outside the group. */

@@ -35,6 +35,17 @@ public final class UndoHistory {
       return entry.id();
    }
 
+   /** Whether a build still in the history changed this position. */
+   public boolean placed(ResourceKey<Level> dimension, BlockPos pos) {
+      for (UndoHistory.Entry e : this.entries) {
+         if (e.dimension().equals(dimension) && e.previous().containsKey(pos)) {
+            return true;
+         }
+      }
+
+      return false;
+   }
+
    public UndoHistory.Entry pop() {
       return this.entries.poll();
    }

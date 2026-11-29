@@ -91,6 +91,41 @@ server.t_build({"blueprint_file": "stored", "walk": walk})
 check("the walk uses the origin stored in the blueprint file",
       sent[-1][0] == "check_walkability" and sent[-1][1].get("origin") == [100, 64, 200], sent[-1])
 
+# half block gaps, repaired by the server itself so that an older mod benefits too
+mod_tools[:] = ["place_blocks"]
+canopy = [[0, 0, 0, "minecraft:cobblestone_wall"], [0, 1, 0, "minecraft:cobblestone_wall"],
+          [0, 2, 0, "minecraft:stone_slab[type=top]"], [1, 2, 0, "minecraft:stone_slab[type=top]"],
+          [5, 0, 0, "minecraft:stone_slab[type=bottom]"], {"pos": [5, 1, 0], "state": "minecraft:chest"}]
+sent.clear()
+text = server.t_place({"blocks": canopy})
+states = [e["state"] if isinstance(e, dict) else e[3] for e in sent[0][1]["blocks"]]
+check("place closes the gap over the post and under the chest",
+      states[2] == "minecraft:stone_slab[type=double]" and states[4] == "minecraft:stone_slab[type=double]", states)
+check("the canopy slab beside it stays a top slab", states[3] == "minecraft:stone_slab[type=top]", states)
+check("the change is reported", "gaps closed before sending (2" in text, text)
+sent.clear()
+server.t_place({"blocks": canopy, "gap_fix": "off"})
+check("gap_fix=off sends the blocks as written", sent[0][1]["blocks"] == canopy, sent[0][1]["blocks"])
+
+
+def gaps(cells):
+    return server.design.close_gaps(cells)[1]
+
+
+wall, top, bottom = "minecraft:cobblestone_wall", "minecraft:stone_slab[type=top]", "minecraft:stone_slab[type=bottom]"
+check("offline: hanging lantern under a top slab", len(gaps({(0, 0, 0): "minecraft:soul_lantern[hanging=true]", (0, 1, 0): top})) == 1)
+check("offline: rail and skull on a bottom slab",
+      len(gaps({(0, 0, 0): bottom, (0, 1, 0): "minecraft:rail", (2, 0, 0): bottom, (2, 1, 0): "minecraft:skeleton_skull"})) == 2)
+check("offline: a desk (top slab over a floor block) is left alone",
+      not gaps({(0, 0, 0): "minecraft:stone", (0, 1, 0): "minecraft:stone", (0, 2, 0): top}))
+check("offline: shelves, ladders, wall torches and stairs are left alone",
+      not gaps({(0, 0, 0): bottom, (0, 1, 0): bottom, (2, 0, 0): bottom, (2, 1, 0): "minecraft:ladder[facing=east]",
+                (4, 0, 0): bottom, (4, 1, 0): "minecraft:wall_torch[facing=east]", (6, 0, 0): bottom,
+                (6, 1, 0): "minecraft:oak_stairs", (8, 0, 0): "minecraft:chest", (8, 1, 0): top}))
+check("offline: a one block railing is only reported",
+      not gaps({(0, 0, 0): wall, (0, 1, 0): top})
+      and any("ends short" in w for w in server.design.lint({(0, 0, 0): wall, (0, 1, 0): top})))
+
 names = {t["name"] for t in server.TOOLS}
 check("walk and protect are offered", {"walk", "protect"} <= names, names)
 

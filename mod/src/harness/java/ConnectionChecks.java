@@ -125,6 +125,8 @@ final class ConnectionChecks {
       "minecraft:oak_stairs[facing=east,half=top]", "minecraft:oak_stairs[facing=north,half=top]",
       "minecraft:oak_fence_gate[facing=north]", "minecraft:oak_fence_gate[facing=east]", "minecraft:stone_slab",
       "minecraft:oak_trapdoor[facing=north,open=true]", "minecraft:torch", "minecraft:lantern",
+      "minecraft:stone_slab[type=top]", "minecraft:oak_slab[type=bottom]", "minecraft:stone_slab[type=top]",
+      "minecraft:lantern[hanging=true]", "minecraft:iron_chain", "minecraft:chest",
    };
 
    /** Random existing worlds with random builds on top; the executed world must match the plan exactly. */
