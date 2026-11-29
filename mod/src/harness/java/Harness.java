@@ -23,6 +23,8 @@ public final class Harness {
       ConnectionChecks.run();
       WalkChecksOffline.run();
       ShapeChecks.run();
+      BlockData.run(List.of(args).contains("dump"));
+      CompilerCrossCheck.run();
       System.out.println();
       System.out.println(passed + " passed, " + failed + " failed");
       System.exit(failed == 0 ? 0 : 1);

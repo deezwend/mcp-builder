@@ -19,3 +19,4 @@ mcpbuilder-share/mcp-server/
 # local machine settings
 /.mcp.json
 .agents/**/__pycache__/
+!mcshape/*.json

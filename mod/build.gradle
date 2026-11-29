@@ -45,6 +45,7 @@ tasks.register('harness', JavaExec) {
     description = 'Runs connection, passage and walker checks without starting the game.'
     classpath = sourceSets.harness.runtimeClasspath
     mainClass = 'Harness'
+    systemProperty 'blockdata', file('../mcshape/blockdata.json').absolutePath
     def work = layout.buildDirectory.dir('harness-run').get().asFile
     workingDir = work
     doFirst { work.mkdirs() }
