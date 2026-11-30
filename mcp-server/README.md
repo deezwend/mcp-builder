@@ -105,6 +105,23 @@ için geçerlidir.
 **Çift kapılar (0.5.1):** yan yana, aynı yöne bakan iki kapının menteşeleri kendiliğinden eşlenir
 (`door_fixes`), böylece açılınca kanatlar ortaya değil kasaya gider. `auto_connect=false` bunu kapatır.
 
+**Yarım kapı (0.5.2):** kapının yalnız alt yarısını yazın; üstüne `' '` ya da hava yazmak fark etmez, üst yarı
+eklenir (yüksek bitkiler ve yatak başı da öyle). Üst hücrede başka blok varsa ya da `replace_filter` onu
+atlıyorsa sonuçta `incomplete_parts` görünür; `support` dünyadaki yarım kapıları `breaks` olarak bildirir.
+
+**Ters basamak ve sandalye (0.5.2):** `facing` yukarı çıkılan yöndür, sandalyede ise sırtlığın olduğu yandır.
+Yalnız kesin olanlar çevrilir ve `stair_fixes` içinde listelenir (`stair_fix=off` ya da `auto_connect=false`
+kapatır): iki zemini birleştiren ters merdiven; arkasında en az 3 blok derin üst zemin, önünde açık zemin olan
+tek basamak ya da sıra; sırtlığı çit + halı/basınç plakası masasına dayalı sandalye. Şüpheliler `support`
+çıktısında `stair` olur. Masa, tezgâh, kolçaklı bank, sıra sıra koltuk, çatı ve süs için uyarı üretilmez.
+Arkasındaki yükselti tek blok derinse masadan ayırt edilemediği için de uyarı yoktur. Düz zemindeki bir
+bankın hangi yöne bakması gerektiği bloklardan anlaşılamaz; inşa sonuçları `seats` altında her sıranın nereye
+baktığını yazar, niyetle karşılaştırın.
+
+**Kemerli pencere (0.5.2):** cam kemerin gerisindeyse, öndeki açıklık ile cam katmanı birlikte tamamen
+örtülmelidir. Açıklığın yarısından azını kapatan cam korkuluk sayılır. Aynı katmandaki delik, bir ön ya da
+arka katmandaki camla kapanıyorsa bildirilmez.
+
 Merdiven kuralı: her basamağın üstünde 2 boş blok ve üçüncü bloğun alttaki 0,8'i gerekir. Üçüncü bloktaki
 **üst yarım blok bile engeldir**; üste kapalı tuzak kapısı engel değildir.
 

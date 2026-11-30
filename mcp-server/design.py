@@ -107,7 +107,8 @@ ORIENTATION_NOTES = {
         "Roof: the slope on the NORTH side of a ridge uses facing=south (it climbs toward the ridge), "
         "the south slope facing=north, east slope facing=west, west slope facing=east. "
         "half=top = upside-down stair (eaves, ceiling trim, the underside of a staircase). "
-        "As a chair the back rest is on the facing side, so a chair whose sitter looks south uses facing=north. "
+        "As a chair the back rest is on the facing side, so a chair whose sitter looks south uses facing=north; "
+        "a seat that should look toward X uses facing = the opposite of the direction to X. "
         "Leave shape out; auto_connect computes corners."
     ),
     "door": (
@@ -222,7 +223,9 @@ INTERIOR RULES
 - Monsters spawn only where block light is 0. Light rooms with a few hidden sources, not with rows of lamps (see lighting).""",
     "furniture": """\
 FURNITURE RECIPES (states written for a room whose wall is on the NORTH side; rotate facings for other walls)
-- Chair: oak_stairs[facing=north] (back rest on the north, sitter looks south). Table: oak_fence with
+- Chair: oak_stairs[facing=north] (back rest on the north, sitter looks south). facing is NOT where the sitter
+  looks: for a seat that looks toward X (table, track, stage, view), facing = the opposite of the direction to X.
+  A chair west of its table is facing=west. Build results list "seats" with where each sitter looks; compare. Table: oak_fence with
   oak_pressure_plate on top, or spruce_trapdoor[half=top] on the floor cell for a low table.
 - Sofa: a row of stairs[facing=north] against the wall, oak_trapdoor[open=true] at both ends as
   arm rests (west end facing=east, east end facing=west).
@@ -670,6 +673,196 @@ def _sandwiched_stair_opp(grid: dict, p: tuple[int, int, int], facing: str) -> s
     return None
 
 
+# --------------------------------------------------------------------------- #
+# stairs that face the wrong way. The mod (0.5.2+) decides this from real block shapes (StairRules); this
+# is the name based version for previews and older mods. A cell the grid does not know satisfies nothing.
+# --------------------------------------------------------------------------- #
+_CERTAIN_DEPTH = 3
+_WARN_DEPTH = 2
+_HEAD_FREE_SUFFIXES = ("_sign", "_banner", "_button", "torch", "lever", "_carpet", "_pressure_plate", "rail")
+
+
+def _opens_by_hand(ident: str) -> bool:
+    return family(ident) in ("door", "fence_gate") and _name(ident) != "iron_door"
+
+
+def _clear(s: str | None) -> bool:
+    """A player can walk through this cell at foot height: air, something flat on the floor, or a door."""
+    if s is None:
+        return False
+    if is_air(s):
+        return True
+    ident, _ = parse_state(s)
+    return _opens_by_hand(ident) or _name(ident).endswith(("_carpet", "_pressure_plate", "rail"))
+
+
+def _open_head(s: str | None) -> bool:
+    return _clear(s) or (s is not None and _name(parse_state(s)[0]).endswith(_HEAD_FREE_SUFFIXES))
+
+
+def _floor_top(s: str | None) -> bool:
+    if s is None or is_air(s):
+        return False
+    ident, props = parse_state(s)
+    if family(ident) == "slab":
+        return props.get("type", "bottom") in ("top", "double")
+    if family(ident) == "stairs":
+        return props.get("half") == "top"
+    return is_full_solid(s)
+
+
+def _ground(s: str | None) -> bool:
+    """Building material solid from the bottom up: not a thin table top, a hedge or furniture."""
+    if s is None or not _is_building_cube(s):
+        return False
+    ident, props = parse_state(s)
+    if family(ident) == "slab":
+        return props.get("type") == "double"
+    return family(ident) not in ("stairs", "trapdoor") and not _name(ident).endswith(("_leaves", "shulker_box"))
+
+
+def _floor_at(grid, p) -> bool:
+    return _clear(grid.get(p)) and _open_head(grid.get(_add(p, DIRS["up"]))) and _floor_top(grid.get(_add(p, DIRS["down"])))
+
+
+def _high_at(grid, p) -> bool:
+    return (_ground(grid.get(p)) and _clear(grid.get(_add(p, DIRS["up"])))
+            and _open_head(grid.get(_add(p, DIRS["up"], 2))))
+
+
+def _bottom_stair(s: str | None) -> str | None:
+    """The facing of a right way up stair, else None."""
+    if not _is_step(s):
+        return None
+    facing = parse_state(s)[1].get("facing", "north")
+    return facing if facing in _LEFT_OF else None
+
+
+def _plain_stair(grid, p) -> str | None:
+    """Facing of a stair that is, and stays, straight. Corners belong to roofs and turning flights."""
+    s = grid.get(p)
+    facing = _bottom_stair(s)
+    if facing is None or parse_state(s)[1].get("shape", "straight") != "straight":
+        return None
+    for way in (facing, OPPOSITE[facing]):
+        other = _bottom_stair(grid.get(_add(p, DIRS[way])))
+        if other is not None and other not in (facing, OPPOSITE[facing]):
+            return None
+    return facing
+
+
+def _post_table(grid, p) -> bool:
+    low, top = grid.get(p), grid.get(_add(p, DIRS["up"]))
+    if low is None or top is None or family(parse_state(low)[0]) != "fence":
+        return False
+    return _name(parse_state(top)[0]).endswith(("_carpet", "_pressure_plate"))
+
+
+def _stair_row(grid, p, facing) -> list:
+    side = DIRS[_LEFT_OF[facing]]
+    first = p
+    while _bottom_stair(grid.get(_add(first, side, -1))) == facing:
+        first = _add(first, side, -1)
+    row = []
+    while _bottom_stair(grid.get(first)) == facing:
+        row.append(first)
+        first = _add(first, side)
+    return row
+
+
+def _armrest(s: str | None) -> bool:
+    if s is None:
+        return False
+    ident, props = parse_state(s)
+    return _name(ident).endswith("_wall_sign") or (family(ident) == "trapdoor" and props.get("open") == "true")
+
+
+def _in_flight(grid, p, facing) -> bool:
+    """Part of a diagonal run, in either direction."""
+    return any(_bottom_stair(grid.get(_add(_add(p, DIRS[facing], k), DIRS[v]))) == facing
+               for k in (1, -1) for v in ("up", "down"))
+
+
+def _reversed_depth(grid, p, facing) -> int:
+    """Raised floor cells behind a stair that would be a step if it faced the other way."""
+    up = DIRS["up"]
+    if not (_floor_top(grid.get(_add(p, DIRS["down"]))) and _clear(grid.get(_add(p, up)))
+            and _open_head(grid.get(_add(p, up, 2))) and _floor_at(grid, _add(p, DIRS[facing]))):
+        return 0
+    depth = 0
+    while depth < _CERTAIN_DEPTH and _high_at(grid, _add(p, DIRS[facing], -(depth + 1))):
+        depth += 1
+    return depth
+
+
+def _furniture_around(grid, p, facing) -> bool:
+    """A chair on the other side of the raised surface, or more rows of seats behind this one."""
+    for k in range(2, 7):
+        far = _add(p, DIRS[facing], -k)
+        if _bottom_stair(grid.get(far)) == OPPOSITE[facing]:
+            return True
+        if not _high_at(grid, far):
+            break
+    return any(_bottom_stair(grid.get(_add(p, DIRS[facing], k))) == facing for k in (2, 3))
+
+
+def stair_findings(grid: dict) -> list[tuple]:
+    """(positions, wanted facing, certain, why) for chairs with their back to a table and for single steps
+    or short rows between two floors that face away from the higher one. Same rules as the mod. Diagonal
+    flights are handled by the staircase check. Seats, counters, roofs and trim give nothing."""
+    out, done = [], set()
+    for p in sorted(grid):
+        facing = _plain_stair(grid, p)
+        if facing is None or p in done or _in_flight(grid, p, facing):
+            continue
+        behind = _add(p, DIRS[facing])
+        if _floor_top(grid.get(_add(p, DIRS["down"]))):
+            if _post_table(grid, behind) and not _post_table(grid, _add(p, DIRS[facing], -1)):
+                done.add(p)
+                out.append(([p], OPPOSITE[facing], True,
+                            "a chair with its back rest against the table: the sitter looks away from it"))
+                continue
+            slab = grid.get(behind)
+            if slab is not None and family(parse_state(slab)[0]) == "slab" and parse_state(slab)[1].get("type") == "top" \
+                    and _bottom_stair(grid.get(_add(behind, DIRS[facing]))) == OPPOSITE[facing]:
+                done.add(p)
+                out.append(([p], OPPOSITE[facing], False, "two chairs have their back rests against the same slab table"))
+                continue
+        row = _stair_row(grid, p, facing)
+        done.update(row)
+        side = DIRS[_LEFT_OF[facing]]
+        if _armrest(grid.get(_add(row[0], side, -1))) or _armrest(grid.get(_add(row[-1], side))):
+            continue
+        depths = [0 if _in_flight(grid, q, facing) else _reversed_depth(grid, q, facing) for q in row]
+        if any(_in_flight(grid, q, facing) for q in row) \
+                or any(n and _furniture_around(grid, q, facing) for q, n in zip(row, depths)):
+            continue
+        wrong = [q for q, n in zip(row, depths) if n >= _WARN_DEPTH]
+        if not wrong:
+            continue
+        certain = all(n >= _CERTAIN_DEPTH and _floor_at(grid, _add(q, DIRS[facing], 2)) for q, n in zip(row, depths))
+        out.append((wrong, OPPOSITE[facing], certain,
+                    "a step up to a floor one block higher toward " + OPPOSITE[facing] + " faces away from it"))
+    return out
+
+
+def complete_parts(grid: dict, origin=(0, 0, 0)) -> tuple[dict, list[str]]:
+    """Air written above a lower door half is room for the upper half. A mod older than 0.5.2 takes it
+    literally and leaves half a door, so the upper half is written out."""
+    ox, oy, oz = origin
+    fixed, notes = dict(grid), []
+    for p, s in grid.items():
+        if is_air(s):
+            continue
+        ident, props = parse_state(s)
+        q = _add(p, DIRS["up"])
+        if family(ident) != "door" or props.get("half", "lower") != "lower" or q not in grid or not is_air(grid[q]):
+            continue
+        fixed[q] = format_state(ident, {**props, "half": "upper"})
+        notes.append(f"door at {[ox + p[0], oy + p[1], oz + p[2]]}: upper half written into the air above it")
+    return fixed, notes
+
+
 def _fence_gate_issue(grid: dict, p: tuple[int, int, int], facing: str) -> tuple[str, str] | None:
     pa, pb = _perp_dirs(facing)
     on_facing = any(_is_fence_or_wall(grid.get(_add(p, DIRS[d]))) for d in (facing, OPPOSITE[facing]))
@@ -714,7 +907,7 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
             up_back = _add(_add(p, fwd, -1), DIRS["up"])
             nxt_is_step = _is_step(grid.get(up_fwd))
             prv_is_step = _is_step(grid.get(up_back))
-            if prv_is_step and not nxt_is_step:
+            if (prv_is_step and not nxt_is_step) or _top_of_backwards_flight(grid, p, facing):
                 backwards.setdefault((facing, p[1]), []).append(p)
             elif _sandwiched_stair_opp(grid, p, facing) is not None:
                 note(f"stairs at {w(p)} faces {facing}, opposite to both neighbours in its row; "
@@ -816,6 +1009,9 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
                     hint = " (there is a block above: use hanging=true)" if above and not is_air(above) else ""
                     note(f"{n} at {w(p)} stands on air{hint}.")
 
+    for cells, wanted, certain, why in stair_findings(grid):
+        note(f"{len(cells)} stair(s) at {w(cells[0])}: {why}; use facing={wanted}" + ("." if certain else " if that is not meant."))
+
     for p, wanted in door_hinge_findings(grid):
         note(f"double door at {w(p)} has swapped hinges, so both leaves open into the middle; use hinge={wanted}.")
 
@@ -843,7 +1039,14 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
 # --------------------------------------------------------------------------- #
 # auto_fix + cross-section rendering + blueprint round-trip
 # --------------------------------------------------------------------------- #
-def auto_fix(grid: dict, origin=(0, 0, 0), gaps: bool = True) -> tuple[dict, list[str]]:
+def _top_of_backwards_flight(grid: dict, p, facing: str) -> bool:
+    """The highest step of a backwards flight has nothing above it, only its neighbour one down ahead."""
+    def same(k, v):
+        return _bottom_stair(grid.get(_add(_add(p, DIRS[facing], k), DIRS[v]))) == facing
+    return same(1, "down") and not (same(1, "up") or same(-1, "down") or same(-1, "up"))
+
+
+def auto_fix(grid: dict, origin=(0, 0, 0), gaps: bool = True, stairs: bool = True) -> tuple[dict, list[str]]:
     """Apply safe deterministic fixes to common orientation/support mistakes."""
     ox, oy, oz = origin
     fixed = dict(grid)
@@ -861,11 +1064,12 @@ def auto_fix(grid: dict, origin=(0, 0, 0), gaps: bool = True) -> tuple[dict, lis
         facing = props.get("facing")
         n = _name(ident)
 
-        if fam == "stairs" and facing in DIRS and props.get("half", "bottom") == "bottom":
+        if stairs and fam == "stairs" and facing in DIRS and props.get("half", "bottom") == "bottom":
             fwd = DIRS[facing]
             nxt = _is_step(grid.get(_add(_add(p, fwd), DIRS["up"])))
             prv = _is_step(grid.get(_add(_add(p, fwd, -1), DIRS["up"])))
-            if (prv and not nxt) or (_sandwiched_stair_opp(grid, p, facing) is not None):
+            if (prv and not nxt) or _top_of_backwards_flight(grid, p, facing) \
+                    or (_sandwiched_stair_opp(grid, p, facing) is not None):
                 new_props = dict(props)
                 new_props["facing"] = OPPOSITE[facing]
                 fixed[p] = format_state(ident, new_props)
@@ -903,6 +1107,17 @@ def auto_fix(grid: dict, origin=(0, 0, 0), gaps: bool = True) -> tuple[dict, lis
                 fixed[p] = format_state(ident, new_props)
                 fixes.append(f"{n} at {w(p)}: changed hanging=false -> hanging=true")
 
+    if stairs:
+        for cells, wanted, certain, why in stair_findings(fixed):
+            if not certain:
+                continue
+            for p in cells:
+                ident, props = parse_state(fixed[p])
+                fixes.append(f"stairs at {w(p)}: flipped facing {props.get('facing', 'north')} -> {wanted} ({why})")
+                fixed[p] = format_state(ident, {**props, "facing": wanted})
+
+    fixed, part_notes = complete_parts(fixed, origin)
+    fixes += part_notes
     fixed, door_notes = pair_doors(fixed, origin)
     fixes += door_notes
 

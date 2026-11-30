@@ -13,6 +13,7 @@ mod/logs/
 !.mcp.json.example
 !mcpbuilder-share/.mcp.json
 *.png
+*.webp
 *_out/
 # distribution copy (written by tools/sync_server.py)
 mcpbuilder-share/mcp-server/

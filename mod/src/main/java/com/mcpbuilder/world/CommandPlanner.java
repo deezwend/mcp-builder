@@ -7,6 +7,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -43,7 +44,14 @@ public final class CommandPlanner {
          for (Entry<BlockPos, CommandPlanner.Target> e : work.entrySet()) {
             BlockState state = e.getValue().state();
             BlockPos partPos = otherPartPos(e.getKey(), state);
-            if (partPos != null && !work.containsKey(partPos)) {
+            if (partPos == null) {
+               continue;
+            }
+
+            // Air written into the second cell (a '.' above a door in a blueprint) is room for the other half, not
+            // a wish for half a door: the game keeps a lone half that a command put there.
+            CommandPlanner.Target there = work.get(partPos);
+            if (there == null || there.state().isAir()) {
                extra.put(partPos, otherPart(e.getValue()));
             }
          }
@@ -85,10 +93,15 @@ public final class CommandPlanner {
          }
       }
 
+      List<String> incomplete = opt.multipart ? incompleteParts(world, filtered) : List.of();
+
       // Before connecting: a wall beside a slab that turns double has to see the double slab.
       GapRules.Outcome gaps = GapRules.apply(world, filtered, opt.gapFix, opt.ownedByUs, opt.replaceFilter);
 
       List<DoorRules.Fix> doors = opt.autoConnect ? DoorRules.apply(world, filtered) : List.of();
+
+      // After the doors and gaps: a step is judged against the floors and doorways as they will be.
+      List<StairRules.Fix> stairs = opt.autoConnect && opt.stairFix ? StairRules.apply(world, filtered) : List.of();
 
       if (opt.autoConnect) {
          // A replace filter limits which blocks get replaced; neighbours still have to connect to the new ones.
@@ -118,8 +131,12 @@ public final class CommandPlanner {
       }
 
       List<String> commands = toCommands(toPlace, opt.strict);
+      Map<BlockPos, BlockState> finished = new HashMap<>();
+      toPlace.forEach((pos, target) -> finished.put(pos, target.state()));
+      List<String> seats = StairRules.seats(AutoConnector.reader(world, finished), filtered.keySet());
       return new CommandPlanner.Plan(
-         commands, previous, changed, unchanged, skippedFilter, skippedUnloaded, addedParts, toPlace, neighbourUpdates, gaps.fixes(), doors
+         commands, previous, changed, unchanged, skippedFilter, skippedUnloaded, addedParts, toPlace, neighbourUpdates, gaps.fixes(), doors,
+         incomplete, stairs, seats
       );
    }
 
@@ -314,6 +331,30 @@ public final class CommandPlanner {
       return true;
    }
 
+   /** Planned doors, tall plants and beds whose other half will not be there: its cell is taken or filtered out. */
+   private static List<String> incompleteParts(WorldView world, Map<BlockPos, CommandPlanner.Target> filtered) {
+      List<String> out = new ArrayList<>();
+
+      for (Entry<BlockPos, CommandPlanner.Target> e : filtered.entrySet()) {
+         BlockState state = e.getValue().state();
+         BlockPos partPos = otherPartPos(e.getKey(), state);
+         if (partPos == null || !world.isLoaded(partPos)) {
+            continue;
+         }
+
+         CommandPlanner.Target planned = filtered.get(partPos);
+         BlockState other = planned != null ? planned.state() : world.get(partPos);
+         if (!Parts.matches(state, other)) {
+            BlockPos p = e.getKey();
+            out.add("[" + p.getX() + ", " + p.getY() + ", " + p.getZ() + "] " + state.typeHolder().getRegisteredName()
+               + " gets no other half: [" + partPos.getX() + ", " + partPos.getY() + ", " + partPos.getZ() + "] will be "
+               + other.typeHolder().getRegisteredName());
+         }
+      }
+
+      return out;
+   }
+
    private static BlockPos otherPartPos(BlockPos pos, BlockState state) {
       if (state.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)) {
          return state.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF) == DoubleBlockHalf.LOWER ? pos.above() : null;
@@ -344,6 +385,8 @@ public final class CommandPlanner {
       public boolean autoWaterlog = true;
       public boolean autoConnect = true;
       public boolean multipart = true;
+      /** Turn stairs that can only be backwards; see StairRules. Off with autoConnect. */
+      public boolean stairFix = true;
       /** Send connected shapes with the strict setblock/fill mode. The server has to offer it. */
       public boolean strict;
       /** Close the slits half blocks leave under and over things; see GapRules. */
@@ -357,7 +400,7 @@ public final class CommandPlanner {
    public record Plan(
       List<String> commands, Map<BlockPos, BlockState> previous, int blocks, int unchanged, int skippedByFilter, int skippedUnloaded, int addedParts,
       Map<BlockPos, CommandPlanner.Target> toPlace, Set<BlockPos> neighbourUpdates, List<GapRules.Fix> gapFixes,
-      List<DoorRules.Fix> doorFixes
+      List<DoorRules.Fix> doorFixes, List<String> incompleteParts, List<StairRules.Fix> stairFixes, List<String> seats
    ) {
       public JsonObject toJson() {
          JsonObject o = new JsonObject();
@@ -383,6 +426,29 @@ public final class CommandPlanner {
                   + fix.to().getSerializedName()
             ));
             o.add("door_fixes", list);
+         }
+
+         if (!this.stairFixes.isEmpty()) {
+            JsonArray list = new JsonArray();
+            this.stairFixes.stream().limit(25).forEach(fix -> list.add(
+               "[" + fix.pos().getX() + ", " + fix.pos().getY() + ", " + fix.pos().getZ() + "] stair facing "
+                  + fix.from().getSerializedName() + " -> " + fix.to().getSerializedName() + " (" + fix.why() + ")"
+            ));
+            o.addProperty("stair_fix_count", this.stairFixes.size());
+            o.add("stair_fixes", list);
+         }
+
+         if (!this.seats.isEmpty()) {
+            JsonArray list = new JsonArray();
+            this.seats.stream().limit(40).forEach(list::add);
+            o.addProperty("seat_row_count", this.seats.size());
+            o.add("seats", list);
+         }
+
+         if (!this.incompleteParts.isEmpty()) {
+            JsonArray list = new JsonArray();
+            this.incompleteParts.stream().limit(25).forEach(list::add);
+            o.add("incomplete_parts", list);
          }
 
          if (!this.neighbourUpdates.isEmpty()) {

@@ -218,6 +218,121 @@ sent.clear()
 server.t_place({"blocks": [[0, 0, 0, door("west", "left")], [0, 0, 1, door("west", "right")]], "auto_connect": False})
 check("auto_connect=false keeps the hinges as written", "hinge=left" in sent[0][1]["blocks"][0][3], sent[0][1])
 
+# stairs: the same scenes as the mod's harness, facing all four ways. u runs sideways, d away from the viewer.
+AROUND = ["north", "east", "south", "west"]
+
+
+def scene(ahead, cells):
+    """cells: {(u, y, d): state}; {ahead}/{back}/{left}/{right} in a state are turned with the scene. The
+    floor and the air above it are part of the scene, so every cell the rules ask about is known."""
+    turn = AROUND.index(ahead)
+    words = {name: AROUND[(turn + k) % 4] for k, name in enumerate(["ahead", "right", "back", "left"])}
+    step = server.design.DIRS
+
+    def at(u, y, d):
+        a, r = step[ahead], step[words["right"]]
+        return (a[0] * d + r[0] * u, y, a[2] * d + r[2] * u)
+
+    grid = {at(u, y, d): "minecraft:stone" if y == -1 else "minecraft:air"
+            for u in range(-6, 9) for y in range(-1, 10) for d in range(-8, 11)}
+    grid.update({at(*pos): "minecraft:" + state.format(**words) for pos, state in cells.items()})
+    return grid, at, words
+
+
+def stair(way):
+    return "spruce_stairs[facing={%s},half=bottom]" % way
+
+
+def raised(width, depth, facing="back", top="stone_bricks"):
+    cells = {(u, 0, 0): stair(facing) for u in range(width)}
+    cells.update({(u, 0, d): top for u in range(width) for d in range(1, depth + 1)})
+    return cells
+
+
+def every_way(name, cells, verdict):
+    failed = []
+    for ahead in AROUND:
+        grid, at, words = scene(ahead, cells)
+        problem = verdict(grid, at, words)
+        if problem is not None:
+            failed.append(f"{ahead}: {problem}")
+    check(f"offline stairs: {name} (four directions)", not failed, failed[:2])
+
+
+def expect(certain=0, warn=0):
+    def verdict(grid, at, words):
+        found = server.design.stair_findings(grid)
+        got = (sum(len(r[0]) for r in found if r[2]), sum(len(r[0]) for r in found if not r[2]))
+        return None if got == (certain, warn) else f"certain/warn {got}: {found}"
+    return verdict
+
+
+def turned_to(positions, way):
+    def verdict(grid, at, words):
+        fixed, notes = server.design.auto_fix(grid)
+        wrong = [fixed[at(*p)] for p in positions if f"facing={words[way]}" not in fixed[at(*p)]]
+        return None if not wrong else f"{wrong} {notes}"
+    return verdict
+
+
+for width in (1, 2, 3):
+    every_way(f"a backwards step, {width} wide, is certain", raised(width, 4), expect(certain=width))
+    every_way(f"and is turned, {width} wide", raised(width, 4), turned_to([(u, 0, 0) for u in range(width)], "ahead"))
+    every_way(f"a correct step is silent, {width} wide", raised(width, 4, "ahead"), expect())
+every_way("a short landing only warns", raised(2, 2), expect(warn=2))
+for length in (2, 3, 6):
+    flight = {(0, k, k): stair("back") for k in range(length)}
+    flight.update({(0, y, k): "stone_bricks" for k in range(length) for y in range(k)})
+    every_way(f"every step of a backwards flight is turned, length {length}", flight,
+              turned_to([(0, k, k) for k in range(length)], "ahead"))
+    good = {pos: state.replace("{back}", "{ahead}") for pos, state in flight.items()}
+    every_way(f"a correct flight is left alone, length {length}", good,
+              lambda grid, at, words: None if not [n for n in server.design.auto_fix(grid)[1] if n.startswith("stairs")]
+              else server.design.auto_fix(grid)[1])
+table = {(0, 0, 0): "oak_fence", (0, 1, 0): "spruce_pressure_plate", (0, 0, -1): stair("ahead"), (0, 0, 1): stair("back")}
+every_way("chairs with their backs to a table are certain", table, expect(certain=2))
+every_way("chairs facing a table are silent", {**table, (0, 0, -1): stair("back"), (0, 0, 1): stair("ahead")}, expect())
+every_way("two chairs backing onto a slab table warn",
+          {(0, 0, 0): "spruce_slab[type=top]", (0, 0, -1): stair("ahead"), (0, 0, 1): stair("back")}, expect(warn=2))
+every_way("a bench against a railing is silent",
+          {**{(u, 0, 1): "oak_fence" for u in range(4)}, **{(u, 0, 0): stair("ahead") for u in range(4)}}, expect())
+quiet = {
+    "a one deep counter": raised(3, 1, top="dark_oak_planks"),
+    "a desk against a wall": {**raised(1, 1), **{(0, y, 2): "stone_bricks" for y in range(4)}},
+    "a long slab table": raised(2, 4, top="spruce_slab[type=top]"),
+    "a long row of crafting tables": raised(1, 4, top="crafting_table"),
+    "a table with chairs on both sides": {**raised(2, 2), (0, 0, 3): stair("ahead"), (1, 0, 3): stair("ahead")},
+    "a big table with chairs on both sides": {**raised(2, 3), (0, 0, 4): stair("ahead"), (1, 0, 4): stair("ahead")},
+    "a bench with armrests before a stage": {**raised(3, 4), (-1, 0, 0): "spruce_trapdoor[facing={left},open=true]",
+                                             (3, 0, 0): "spruce_trapdoor[facing={right},open=true]"},
+    "rows of seats before a stage": {**raised(3, 4), **{(u, 0, -2): stair("back") for u in range(3)}},
+    "a free standing bench": {(0, 0, 0): stair("ahead"), (1, 0, 0): stair("ahead")},
+    "a flower bed edged with stairs": {**raised(3, 4, top="dirt"),
+                                       **{(u, 1, d): "poppy" for u in range(3) for d in range(1, 5)}},
+    "eaves round a flat roof": {**{(u, 4, 0): stair("back") for u in range(4)},
+                                **{(u, 4, d): "spruce_planks" for u in range(4) for d in range(1, 5)}},
+    "a plinth along a wall": {**{(u, 0, 0): stair("ahead") for u in range(4)},
+                              **{(u, y, 1): "stone_bricks" for u in range(4) for y in range(4)}},
+}
+for label, cells in quiet.items():
+    every_way(f"{label} is silent", cells, expect())
+grid, at, words = scene("north", raised(2, 4))
+check("auto_fix with stairs off keeps every stair", server.design.auto_fix(grid, stairs=False)[0] == grid)
+check("preview and check name a backwards step",
+      any("faces away from it" in w for w in server.design.lint(grid, lighting=False)),
+      server.design.lint(grid, lighting=False))
+
+# the air a blueprint writes above a door
+bp = {(0, 0, 0): door("north", "left"), (0, 1, 0): "minecraft:air"}
+fixed, notes = server.design.auto_fix(bp)
+check("auto_fix writes the upper half into the air above a door",
+      "half=upper" in fixed[(0, 1, 0)] and "facing=north" in fixed[(0, 1, 0)] and len(notes) == 1, (fixed, notes))
+check("an unknown cell above a door is left to the mod", (0, 1, 0) not in server.design.auto_fix({(0, 0, 0): door("north", "left")})[0])
+report = server.format_checks({"incomplete_parts": ["[0, 0, 0] x"], "stair_fixes": ["[1, 2, 3] y"], "stair_fix_count": 1,
+                               "seats": ["3 seat(s) at z"]})
+check("the new report fields are shown", any("INCOMPLETE" in line for line in report)
+      and any("stair_fix=off" in line for line in report) and any("BACK REST" in line for line in report), report)
+
 names = {t["name"] for t in server.TOOLS}
 check("walk and protect are offered", {"walk", "protect"} <= names, names)
 

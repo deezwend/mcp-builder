@@ -90,6 +90,86 @@ sonradan değişmiş olabilir. İnşayı yapan session'a bu bulgular söylenmedi
   (`door_fixes`); `support` dünyadaki ters çiftleri bildiriyor. Tek kapı, üçlü sıra ve `auto_connect=false`
   değişmiyor. Oyunda henüz denenmedi; kütüphanedeki kapılara dokunulmadı.
 
+## Gar testi (mod 0.5.1 kurulu; 0.5.2'de düzeltildi, oyunda henüz denenmedi)
+
+Garı Gemini (Antigravity) kurdu. Gönderdiği tasarım (`design_station.py`, `station_main.json`) diskte bulundu.
+Dünyadaki gar da yalnız okuma ile kopyalandı (orijin -7139283, 138, 28663188; 62×26×48). Hiçbir blok
+değiştirilmedi. Aşağıdaki nedenler bu iki kaynaktan geliyor. Ekran görüntülerinin hangi bloğa ait olduğu
+çevredeki ayrıntılardan eşleştirildi.
+
+### 5. Kemerli pencerenin üst kısmı camsız (kullanıcı buldu)
+
+![Pencere](test_bulgulari/5-gar-kemerli-pencere.webp)
+
+- **Görünen:** cam alttaki düz kısmı kapatıyor; kemerin üst basamaklarının arkası açık.
+- **Gerçek neden (ilk teşhis yanlıştı):** cam "bir blok geride" değil, kemerle **aynı katmanda** (güney kanadı,
+  yerel x=17..19, z=36). Cam bloğun ortasında durduğu için geride görünüyor. Üst sıradaki orta cam, ters
+  basamaklara bağlanmıyor (`east=false, west=false`) ve yalnız ince bir direk oluyor.
+- **0.5.1 denetimi bu delikleri buluyordu** (bu garda 49 `see-through`). Gemini'nin kayıtlarında
+  `support_issues` ya da `see-through` hiç geçmiyor.
+- **Ayrıca koddaki gerçek kör nokta:** cam gerçekten geride olup kemerin üstünü açık bırakırsa 0.5.1 sessiz
+  kalıyordu. `RoundTwoChecks` içindeki eski test de bunu doğru sayıyordu.
+- **0.5.2:** öndeki kapalı açıklık, cam katmanı ve onun arkasındaki katman birlikte denetleniyor. Açıklığın
+  yarısından azını kapatan cam korkuluk sayılıyor. Arkaya tam cam katmanı eklenen pencere artık temiz geçiyor
+  (eskiden yine uyarı veriyordu). Eksik testler dört yönde düzeltildi. Gerçek garda yeni tarama hiç yanlış uyarı
+  vermedi; aynı katmandaki 49 bulgu değişmedi. Mesaj, camın neden bağlanmadığını ve çözümü söylüyor.
+- Delikler otomatik düzeltilmiyor.
+- **Sınır:** yalnız camın bir blok önü ve arkası bakılır.
+
+### 6. Çift kapı (kullanıcı buldu) — neden kanıtlandı
+
+![Kapı](test_bulgulari/6-gar-cift-kapi.webp)
+
+- **Görünen:** kapının yalnız bir blokluk kısmı var; üstü lentoya kadar açık.
+- **Neden:** tasarım betiği her kapının alt yarısının üstüne `minecraft:air` yazıyor. Gönderilen dosyada 25
+  alt yarının 25'inin üstü hava. `CommandPlanner`, üst hücre istekte zaten varsa (hava olsa bile) üst yarıyı
+  eklemiyordu. Kapılar `strict` olmadan gidiyor, ama oyunun `setblock` kodu (`BlockInput.place`, bytecode'dan
+  doğrulandı) komşu güncellemesi hava verirse yazılan durumu koyuyor. Sonuç: yalnız duran yarım kapı.
+- Hata gerçek `DoorBlock` koduyla testte yeniden üretildi (menteşeleri eşlenmiş iki alt yarı, üstleri hava).
+  Menteşe eşleştirmesi neden değildi.
+- **Dünyada şu an 15 kapı hâlâ yarım** (9 ladin; 3 koyu meşe çift, yani 6 kanat). Bazı kapılar sonradan
+  tamamlanmış.
+- **0.5.2:** üstteki hava üst yarıyla (yüksek bitki, yatak başı da öyle) tamamlanıyor. Üst hücrede başka blok
+  varsa ya da filtre atlıyorsa `incomplete_parts`. `support` yarım kapıyı `breaks`, iki yarısı uyuşmayanı `door`
+  olarak bildiriyor. İki yarıya farklı menteşe verilmesi de engellendi. Eski mod için sunucunun `auto_fix`'i
+  havanın yerine üst yarıyı yazıyor.
+- Var olan yarım kapılara dokunulmadı.
+
+### 7. Tren önü (kullanıcı buldu)
+
+![Tren](test_bulgulari/7-gar-tren-onu.webp)
+
+- **Hata:** trenin önündeki ladin basamaklar ters konmuş.
+- **Gerçekte bunlar peron bankı (ilk teşhis, "iki zemin arası basamak", yanlıştı):** Peron 1'de yerel z=19,
+  x=17..19 (yanında x=15'te iron_trapdoor kapaklı çöp kovası). Bank `facing=north` yazılmış, yani sırtlığı
+  trene dönük, oturan trene arkasını veriyor. Peron 2'de (z=3) aynı hata aynalı.
+- **Kök neden:** tasarımcı `facing`'i "oturanın baktığı yön" sanmış. Betikte "yürüyüş yoluna bakan banklar"
+  yorumunun altında bank yoldan öteye bakıyor. Aynı yanlış kafe ve restorandaki 8 masanın **16 sandalyesinde**
+  de var: hepsinin sırtlığı masaya dönük.
+- **0.5.2, mod (`StairRules`, gerçek şekiller) ve sunucu (`design.py`, ada göre):**
+  - Otomatik çevrilen kesin durumlar (`stair_fixes`; `stair_fix=off` ya da `auto_connect=false` kapatır):
+    iki zemini birleştiren ters merdiven; arkasında en az 3 blok derin üst zemin ve önünde en az 2 hücre açık
+    zemin olan tek basamak ya da sıra; sırtlığı çit + halı/basınç plakası masasına dayalı sandalye.
+  - Yalnız uyarı (`stair`): 2 blok derin üst zemin; sıranın yalnız bir kısmı uyuyorsa; iki yana zemin
+    bağlamayan ters merdiven (yalnız modda; sunucu `auto_fix` bunu eskisi gibi çevirir); aynı yarım blok
+    masaya sırtını veren iki sandalye.
+  - Sessiz: tezgâh, duvara dayalı masa, yarım blok ya da eşya masası, iki yanında sandalye olan masa,
+    kolçaklı bank, sıra sıra koltuk, korkuluğa dayalı bank, çiçeklik, çatı, saçak, süpürgelik.
+  - Sunucuda ters bir merdivenin en üst basamağı çevrilmeden kalıyordu; düzeltildi.
+- **Bank otomatik düzeltilmiyor.** Düz zeminde duran bankın nereye bakması gerektiği bloklardan anlaşılamaz.
+  Bunun yerine her inşa sonucu `seats` altında her sıranın nereye baktığını yazıyor; araç açıklamaları da
+  `facing`'in sırtlık yönü olduğunu söylüyor. İnşa eden modelin bunu okuyup düzeltmesi gerekir.
+- **Sınır:** arkasındaki yükselti tek blok derin olan ters basamak, masa/tezgâhtan ayırt edilemediği için
+  sessiz kalır.
+- **Gerçek gar kopyasında:** mod ve sunucu aynı sonucu verdi: 16 kesin (hepsi sandalye), 0 uyarı. Peron
+  bankları `seats` listesinde "trenden uzağa bakıyor" diye görünüyor.
+
+### Doğrulama
+
+- `./gradlew harness --offline` 304/304; `tools/test_server.py` ve `tools/test_shapes.py` 0 hata;
+  `mcpbuilder-0.5.2.jar` temiz derlendi.
+- Jar kurulmadı; 0.5.2 oyunda denenmedi.
+
 ## İnşa bitince
 
 - [ ] İnşa eden session'ın raporunda bu iki hata var mı?

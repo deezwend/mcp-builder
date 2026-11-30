@@ -18,7 +18,8 @@ import net.minecraft.world.level.block.state.properties.Property;
 /**
  * A map of blocks that also executes setblock and fill the way the vanilla command code does:
  * without strict the placed block is first updated from its neighbours (written properties win), and
- * afterwards every neighbour is shape-updated; with strict neither happens.
+ * afterwards every neighbour is shape-updated; with strict neither happens. Shape updates are only run for
+ * connected shapes and doors.
  */
 final class FakeWorld implements WorldView {
    final Map<BlockPos, BlockState> blocks = new HashMap<>();
@@ -113,12 +114,17 @@ final class FakeWorld implements WorldView {
    }
 
    private BlockState updated(BlockState state, BlockPos pos, Direction dir) {
-      if (!com.mcpbuilder.world.AutoConnector.isConnectable(state.getBlock())) {
+      if (!reshapes(state)) {
          return state;
       }
       var reader = com.mcpbuilder.world.AutoConnector.reader(this, Map.of());
       BlockPos next = pos.relative(dir);
       return state.updateShape(reader, com.mcpbuilder.world.AutoConnector.NOOP_TICKS, pos, dir, next, this.get(next), RandomSource.create(0L));
+   }
+
+   private static boolean reshapes(BlockState state) {
+      return com.mcpbuilder.world.AutoConnector.isConnectable(state.getBlock())
+         || state.getBlock() instanceof net.minecraft.world.level.block.DoorBlock;
    }
 
    /** Like the game, a block changed without strict passes shape updates on to the blocks beside it. */
@@ -137,7 +143,7 @@ final class FakeWorld implements WorldView {
       for (Direction dir : Direction.values()) {
          BlockPos next = pos.relative(dir);
          BlockState neighbour = this.get(next);
-         if (com.mcpbuilder.world.AutoConnector.isConnectable(neighbour.getBlock())) {
+         if (reshapes(neighbour)) {
             this.set(next, this.updated(neighbour, next, dir.getOpposite()), true);
          }
       }

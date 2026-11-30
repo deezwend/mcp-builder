@@ -23,16 +23,26 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  * Holes in glazed openings. A wall with glass is looked at from the front, every block's real shape
  * flattened onto it. A hole that touches glass and is closed in on all sides is a mistake: a pane that does
  * not reach the stair beside it, or the empty corners of an arch made of stairs. A gap that leads out into
- * open air (a railing, an unglazed arch) is left alone.
+ * open air (a railing, an unglazed arch) is left alone. Glass in the layer behind closes such a hole too.
+ *
+ * <p>Glass may also stand a block behind the wall whose opening it fills. In the glass's own layer the top of
+ * the glass then borders open room, so the wall in front is looked at as well: its closed in opening and the
+ * glass layer together must leave nothing to see through. Glass that covers only the lesser part of the
+ * opening is taken for a balustrade.
  */
 public final class GlazingCheck {
    /** Samples per block side. */
    private static final int N = 8;
    /** A hole larger than this many blocks is an open design, not a slit. */
    private static final int OPEN_BLOCKS = 6;
+   /** Arched windows can be large; with glass behind them they are still closed designs. */
+   private static final int RECESSED_BLOCKS = 40;
+   /** Glass set back has to cover this much of an opening to count as its glazing. */
+   private static final double GLAZED_SHARE = 0.5;
    private static final int MIN_SAMPLES = 4;
 
-   public record Hole(BlockPos glass, Set<BlockPos> cells, double area) {
+   /** behind: the glass stands a layer behind the opening, which it does not fill. */
+   public record Hole(BlockPos glass, Set<BlockPos> cells, double area, boolean behind) {
    }
 
    private GlazingCheck() {
@@ -42,6 +52,10 @@ public final class GlazingCheck {
       List<Hole> out = new ArrayList<>();
       Map<Direction.Axis, Set<Long>> done = new HashMap<>();
       Map<Direction.Axis, Map<BlockPos, boolean[]>> masks = new HashMap<>();
+      // Looking behind is judged per side, and with its own idea of what counts as open.
+      Map<String, Set<Long>> doneBehind = new HashMap<>();
+      Map<Direction.Axis, Set<Long>> openInLayer = new HashMap<>();
+      Map<Direction.Axis, Set<Long>> openInFront = new HashMap<>();
 
       for (BlockPos pos : positions) {
          BlockState state = reader.getBlockState(pos);
@@ -58,9 +72,30 @@ public final class GlazingCheck {
                   continue;
                }
 
-               Hole hole = flood(reader, cache, pos, across, seed, seen);
+               Hole hole = hole(reader, cache, pos, across, seed, seen, openInLayer.computeIfAbsent(across, k -> new HashSet<>()));
                if (hole != null && out.stream().noneMatch(h -> h.cells().equals(hole.cells()))) {
                   out.add(hole);
+               }
+            }
+
+            for (int side : new int[]{1, -1}) {
+               BlockPos front = deeper(pos, across, side);
+               if (isGlass(reader.getBlockState(front))) {
+                  continue;
+               }
+
+               Set<Long> looked = doneBehind.computeIfAbsent(across.getName() + side, k -> new HashSet<>());
+               Set<Long> open = openInFront.computeIfAbsent(across, k -> new HashSet<>());
+
+               for (long seed : seeds(reader, cache, front, across)) {
+                  if (looked.contains(seed)) {
+                     continue;
+                  }
+
+                  Hole hole = behind(reader, cache, pos, front, across, seed, looked, open);
+                  if (hole != null && out.size() < limit && out.stream().noneMatch(h -> h.cells().equals(hole.cells()))) {
+                     out.add(hole);
+                  }
                }
             }
          }
@@ -132,43 +167,145 @@ public final class GlazingCheck {
       }
    }
 
-   private static Hole flood(
+   /** An enclosed hole in the glass's own layer, unless glass in the layer in front or behind closes it. */
+   private static Hole hole(
       AutoConnector.VirtualLevelReader reader, Map<BlockPos, boolean[]> cache, BlockPos glass, Direction.Axis across, long seed,
-      Set<Long> seen
+      Set<Long> seen, Set<Long> openAir
    ) {
-      Deque<int[]> open = new ArrayDeque<>();
-      Set<Long> region = new HashSet<>();
+      Set<Long> region = flood(reader, cache, glass, across, seed, OPEN_BLOCKS, openAir);
+      seen.addAll(region == null ? Set.of(seed) : region);
+      if (region == null || region.size() < MIN_SAMPLES) {
+         return null;
+      }
+
+      for (int side : new int[]{1, -1}) {
+         BlockPos layer = deeper(glass, across, side);
+         long open = region.stream().filter(k -> !glazed(reader, cache, layer, across, u(k), v(k))).count();
+         if (open < MIN_SAMPLES) {
+            return null;
+         }
+      }
+
       Set<BlockPos> cells = new HashSet<>();
-      open.add(new int[]{(int)(seed >> 36), (int)(seed << 28 >> 44)});
+      region.forEach(k -> cells.add(cell(glass, across, Math.floorDiv(u(k), N), Math.floorDiv(v(k), N))));
+      return new Hole(glass, cells, region.size() / (double)(N * N), false);
+   }
+
+   /** What stays open when the wall opening in front of this glass is laid over the glass layer. */
+   private static Hole behind(
+      AutoConnector.VirtualLevelReader reader, Map<BlockPos, boolean[]> cache, BlockPos glass, BlockPos front,
+      Direction.Axis across, long seed, Set<Long> looked, Set<Long> openAir
+   ) {
+      Set<Long> region = flood(reader, cache, front, across, seed, RECESSED_BLOCKS, openAir);
+      looked.add(seed);
+      if (region == null) {
+         return null;
+      }
+
+      // The verdict is the same for every piece of glass in this layer, so one look per opening is enough.
+      looked.addAll(region);
+
+      Set<BlockPos> opening = new HashSet<>();
+      region.forEach(k -> opening.add(cell(front, across, Math.floorDiv(u(k), N), Math.floorDiv(v(k), N))));
+
+      // With glass in the opening itself, its own layer is where it is judged.
+      for (BlockPos pos : opening) {
+         if (isGlass(reader.getBlockState(pos))) {
+            return null;
+         }
+      }
+
+      BlockPos further = deeper(glass, across, depth(glass, across) - depth(front, across));
+      int covered = 0;
+      List<Long> open = new ArrayList<>();
+
+      for (long k : region) {
+         if (glazed(reader, cache, glass, across, u(k), v(k))) {
+            covered++;
+         } else if (!covered(reader, cache, glass, across, u(k), v(k)) && !covered(reader, cache, further, across, u(k), v(k))) {
+            open.add(k);
+         }
+      }
+
+      if (covered < region.size() * GLAZED_SHARE || open.size() < MIN_SAMPLES) {
+         return null;
+      }
+
+      Set<BlockPos> cells = new HashSet<>();
+      open.forEach(k -> cells.add(cell(front, across, Math.floorDiv(u(k), N), Math.floorDiv(v(k), N))));
+      return new Hole(glass, cells, open.size() / (double)(N * N), true);
+   }
+
+   /** The uncovered samples reachable from the seed in one layer, or null when they lead out into the open. */
+   private static Set<Long> flood(
+      AutoConnector.VirtualLevelReader reader, Map<BlockPos, boolean[]> cache, BlockPos plane, Direction.Axis across, long seed,
+      int blocks, Set<Long> openAir
+   ) {
+      if (openAir.contains(seed)) {
+         return null;
+      }
+
+      Deque<Long> open = new ArrayDeque<>();
+      Set<Long> region = new HashSet<>();
+      open.add(seed);
       region.add(seed);
-      boolean leadsOut = false;
 
       while (!open.isEmpty()) {
-         int[] p = open.poll();
-         cells.add(cell(glass, across, Math.floorDiv(p[0], N), Math.floorDiv(p[1], N)));
-         if (region.size() > OPEN_BLOCKS * N * N) {
-            leadsOut = true;
-            break;
+         long at = open.poll();
+         if (region.size() > blocks * N * N) {
+            openAir.addAll(region);
+            return null;
          }
 
          for (int[] step : new int[][]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
-            int u = p[0] + step[0];
-            int v = p[1] + step[1];
-            long k = key(u, v, glass, across);
-            if (!region.contains(k) && !covered(reader, cache, glass, across, u, v)) {
+            int u = u(at) + step[0];
+            int v = v(at) + step[1];
+            long k = key(u, v, plane, across);
+            if (!region.contains(k) && !covered(reader, cache, plane, across, u, v)) {
+               if (openAir.contains(k)) {
+                  openAir.addAll(region);
+                  return null;
+               }
+
                region.add(k);
-               open.add(new int[]{u, v});
+               open.add(k);
             }
          }
       }
 
-      seen.addAll(region);
-      return leadsOut || region.size() < MIN_SAMPLES ? null : new Hole(glass, cells, region.size() / (double)(N * N));
+      return region;
+   }
+
+   private static int u(long key) {
+      return (int)(key >> 36);
+   }
+
+   private static int v(long key) {
+      return (int)(key << 28 >> 44);
+   }
+
+   private static int depth(BlockPos pos, Direction.Axis across) {
+      return across == Direction.Axis.X ? pos.getZ() : pos.getX();
+   }
+
+   private static BlockPos deeper(BlockPos pos, Direction.Axis across, int by) {
+      return across == Direction.Axis.X ? pos.offset(0, 0, by) : pos.offset(by, 0, 0);
+   }
+
+   private static boolean glazed(
+      AutoConnector.VirtualLevelReader reader, Map<BlockPos, boolean[]> cache, BlockPos plane, Direction.Axis across, int u, int v
+   ) {
+      BlockPos pos = cell(plane, across, Math.floorDiv(u, N), Math.floorDiv(v, N));
+      return isGlass(reader.getBlockState(pos)) && covered(reader, cache, plane, across, u, v);
+   }
+
+   private static boolean isGlass(BlockState state) {
+      return !wallDirections(state).isEmpty();
    }
 
    /** u in the top 28 bits, v in the next 20, the wall's depth in the rest. */
    private static long key(int u, int v, BlockPos plane, Direction.Axis across) {
-      int depth = across == Direction.Axis.X ? plane.getZ() : plane.getX();
+      int depth = depth(plane, across);
       return (long)u << 36 | (v & 0xFFFFFL) << 16 | (depth & 0xFFFFL);
    }
 

@@ -10,6 +10,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.DoorHingeSide;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 
 /**
  * Hinges of double doors. Two doors side by side facing the same way must have their hinges on the
@@ -31,6 +32,11 @@ public final class DoorRules {
       BlockState door = reader.getBlockState(pos);
       if (!(door.getBlock() instanceof DoorBlock)) {
          return null;
+      }
+
+      // The lower half decides for both, so that a broken neighbour cannot give them different hinges.
+      if (door.getValue(DoorBlock.HALF) == DoubleBlockHalf.UPPER && Parts.matches(door, reader.getBlockState(pos.below()))) {
+         return pairHinge(reader, pos.below());
       }
 
       Direction facing = door.getValue(DoorBlock.FACING);

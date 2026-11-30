@@ -101,6 +101,16 @@ public final class BuilderTools {
       stair corner shapes, and fence gate in_wall flags against both planned and existing neighbours
       before emitting commands. Properties you write are kept exactly.
       Double doors: two doors side by side with the same facing get their hinges paired automatically (door_fixes).
+      Write only the lower half of a door; ' ' or air above it both get the upper half. incomplete_parts lists any
+      door, tall plant or bed that will exist only half.
+      Stairs and seats: facing is the side you walk up, and on a chair the BACK REST side. A seat that should
+      look toward X (table, track, stage) uses facing = the opposite of the direction to X. Every build lists
+      "seats" with where each sitter looks: compare it with what you meant and flip the wrong ones. Stairs that can
+      only be backwards are turned and listed in stair_fixes (stair_fix="off" keeps them); doubtful ones appear
+      as "stair" in support_issues.
+      Arched windows: panes do not connect to the side of an upside down stair, so glass in the arch's own layer
+      leaves holes. Keep the arch and put the glass in the layer behind, as high and wide as the whole arch.
+      Read support_issues after every build and fix what is not intended before calling it finished.
       The tools handle automatically: the upper half of doors/tall plants and the head of beds
       (place only the lower half / foot) and waterlogging when placing into water source blocks.
       Only chunks the player has loaded (render distance) can be read or built in.
@@ -179,6 +189,10 @@ public final class BuilderTools {
       JsonObject gapArg = Schema.enumOf(
          "Close half block slits by making slabs double: planned (default; this build and earlier builds of this session), all (also slabs already in the world), off (the slits are intended).",
          "planned", "all", "off"
+      );
+      JsonObject stairArg = Schema.enumOf(
+         "Stairs that can only be backwards (a flight or a deep step facing downhill, a chair with its back to a post table): auto (default; turned and listed in stair_fixes) or off. auto_connect=false also turns this off.",
+         "auto", "off"
       );
       JsonObject strictArg = Schema.bool("Send connected shapes with the strict command mode when the server has it (default true).");
       JsonObject listArg = Schema.integer("With dry_run: how many planned blocks to list (default 300, max 20000).");
@@ -271,6 +285,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
+               .prop("stair_fix", stairArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::placeBlocks)
@@ -295,6 +310,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
+               .prop("stair_fix", stairArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::fill)
@@ -322,6 +338,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
+               .prop("stair_fix", stairArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::drawShape)
@@ -348,6 +365,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
+               .prop("stair_fix", stairArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::placeBlueprint)
@@ -380,6 +398,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
+               .prop("stair_fix", stairArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildStairs(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
@@ -411,6 +430,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
+               .prop("stair_fix", stairArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildRoof(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
@@ -444,6 +464,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
+               .prop("stair_fix", stairArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildFence(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
@@ -508,6 +529,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
+               .prop("stair_fix", stairArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::detail)
@@ -985,6 +1007,12 @@ public final class BuilderTools {
 
          opt.replaceFilter = filter;
          opt.gapFix = GapRules.Mode.parse(args.string("gap_fix", "planned"));
+         String stairFix = args.string("stair_fix", "auto");
+         if (!stairFix.equals("auto") && !stairFix.equals("off")) {
+            throw new ToolException("stair_fix must be auto or off");
+         }
+
+         opt.stairFix = stairFix.equals("auto");
          opt.ownedByUs = pos -> this.undo.placed(level.dimension(), pos);
          WorldView world = WorldView.of(level);
          CommandPlanner.Plan plan = CommandPlanner.plan(world, targets, opt);

@@ -651,6 +651,7 @@ def summarize_job(obj: dict) -> str:
         lines.append(format_door_fixes(obj))
     if obj.get("gap_fixes"):
         lines.append(format_gap_fixes(obj))
+    lines += format_checks(obj)
     if obj.get("support_issues"):
         lines.append(format_issues(obj["support_issues"]))
     if obj.get("note"):
@@ -711,6 +712,25 @@ def format_gap_fixes(report: dict) -> str:
     return "\n".join(lines)
 
 
+def format_checks(report: dict) -> list[str]:
+    """Half built doors, stairs the mod turned, and where each seat looks (mod 0.5.2+)."""
+    lines = []
+    if report.get("incomplete_parts"):
+        lines.append("INCOMPLETE doors, tall plants or beds (only one half will exist):")
+        lines += [f"  {line}" for line in report["incomplete_parts"]]
+    if report.get("stair_fixes"):
+        total = report.get("stair_fix_count", len(report["stair_fixes"]))
+        lines.append(f"backwards stairs turned ({total}; stair_fix=off keeps them):")
+        lines += [f"  {line}" for line in report["stair_fixes"]]
+    if report.get("seats"):
+        lines.append("seats: check each one looks where you meant (facing is the BACK REST side, so flip it if not):")
+        lines += [f"  {line}" for line in report["seats"]]
+        hidden = report.get("seat_row_count", 0) - len(report["seats"])
+        if hidden > 0:
+            lines.append(f"  ... {hidden} more row(s) not listed; dry_run the build in parts to see them")
+    return lines
+
+
 def format_door_fixes(report: dict) -> str:
     return "double door hinges paired:\n" + "\n".join(f"  {line}" for line in report.get("door_fixes") or [])
 
@@ -725,6 +745,7 @@ def format_dry_run(report: dict) -> str:
         lines.append(format_door_fixes(report))
     if report.get("gap_fixes"):
         lines.append(format_gap_fixes(report))
+    lines += format_checks(report)
     if report.get("protected_violations"):
         lines.append(f"  PROTECTED PASSAGE VIOLATIONS ({report.get('protected_violation_count')}):")
         lines += [f"    {v}" for v in report["protected_violations"]]
@@ -1228,7 +1249,7 @@ def require_new_mod(feature: str) -> None:
         )
 
 
-NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect", "gap_fix")
+NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect", "gap_fix", "stair_fix")
 
 
 def _build_common_args(args):
@@ -1277,7 +1298,8 @@ def t_fill(args):
 
 def repair_blocks(blocks: list, args) -> tuple[list, list[str]]:
     """Double door hinges and half block gaps among the blocks of one place call, so both also work with an
-    older mod. auto_connect=false keeps every property as written; gap_fix=off keeps the gaps."""
+    older mod. auto_connect=false keeps every property as written; gap_fix=off keeps the gaps, stair_fix=off the
+    stairs."""
     doors = args.get("auto_connect") is not False
     gaps = args.get("gap_fix") != "off"
     grid, index = {}, {}
@@ -1293,6 +1315,12 @@ def repair_blocks(blocks: list, args) -> tuple[list, list[str]]:
     fixed, notes = dict(grid), []
     if doors:
         fixed, notes = design.pair_doors(fixed)
+    if doors and args.get("stair_fix") != "off":
+        for cells, wanted, certain, why in design.stair_findings(fixed):
+            for p in cells if certain else []:
+                ident, props = design.parse_state(fixed[p])
+                notes.append(f"stairs at {list(p)}: flipped facing {props.get('facing', 'north')} -> {wanted} ({why})")
+                fixed[p] = design.format_state(ident, {**props, "facing": wanted})
     if gaps:
         fixed, gap_notes = design.close_gaps(fixed)
         notes += gap_notes
@@ -1503,7 +1531,8 @@ def t_build(args):
     if bool_arg(args, "auto_fix", True):
         try:
             grid = design.blueprint_grid(bp["palette"], bp["layers"])
-            fixed_grid, fixes = design.auto_fix(grid, gaps=args.get("gap_fix") != "off")
+            fixed_grid, fixes = design.auto_fix(grid, gaps=args.get("gap_fix") != "off",
+                                                stairs=args.get("stair_fix") != "off")
             if fixes:
                 bp = design.grid_to_blueprint(fixed_grid, bp)
         except ValueError:
@@ -2223,6 +2252,9 @@ BUILD_CHECK_PROPS = {
     "walk": {"type": "object", "description": "{start:[x,y,z], targets:[...], allow_jump?}: checked on the plan (dry_run) or on the finished build. Coordinates use the same origin/rotation as the build."},
     "ignore_protected": {"type": "boolean", "default": False},
     "strict": {"type": "boolean", "default": True, "description": "Send connected shapes with the strict command mode."},
+    "stair_fix": {"type": "string", "enum": ["auto", "off"], "default": "auto",
+                  "description": "Turn stairs that can only be backwards (a flight or deep step facing downhill, a chair "
+                                 "with its back to a post table). off keeps them; auto_connect=false also turns it off."},
     "gap_fix": {"type": "string", "enum": ["planned", "all", "off"], "default": "planned",
                 "description": "Close half block slits by making slabs double: planned = this build, all = also slabs already in the world, off = slits are intended."},
     "max_listed": {"type": "integer", "default": 300, "description": "dry_run: how many planned blocks to list."},

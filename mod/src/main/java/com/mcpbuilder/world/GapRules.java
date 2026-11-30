@@ -281,7 +281,7 @@ public final class GapRules {
    }
 
    /** Full cubes that are things standing somewhere rather than building material. */
-   private static boolean isFurniture(BlockState state) {
+   static boolean isFurniture(BlockState state) {
       if (state.hasBlockEntity() || state.getBlock() instanceof CraftingTableBlock) {
          return true;
       }
