@@ -17,6 +17,7 @@ import com.mcpbuilder.world.Details;
 import com.mcpbuilder.world.GapRules;
 import com.mcpbuilder.world.GlazingRules;
 import com.mcpbuilder.world.LightSurvey;
+import com.mcpbuilder.world.RawCommands;
 import com.mcpbuilder.world.SupportCheck;
 import com.mcpbuilder.world.WalkWorld;
 import com.mcpbuilder.world.Windows;
@@ -115,8 +116,15 @@ public final class BuilderTools {
       Use build_window, place a full glass layer 1 block behind the opening (covering the entire arch), or
       move decorative arch/rosette stairs 1 block outward as exterior trim. When the interior side is clear,
       glazing_fix="auto" seals arched openings automatically (glazing_fixes).
-      Any 'breaks', 'see-through' or 'glazing' item in support_issues means the build is NOT finished — fix
-      it before moving on.
+      Thin blocks (fences, walls, panes, iron bars) never connect diagonally. For anything round use
+      build_fence with center + radius (and start_angle / end_angle for an arc): never compute a circle by hand.
+      Where a run still touches only at a corner, the missing block is added (corner_fixes).
+      Never put thin blocks over or beside a door: the door stands at the edge of its cell and they stand in
+      the middle, so a gap shows. Use a full wall block or full glass; the build swaps them itself
+      (doorway_fixes), but keeps cages and railings. For bars or panes above a door, put a full block directly
+      above the door and them above that. Raw setblock/fill of doors and thin blocks is refused.
+      Any 'breaks', 'see-through', 'glazing', 'doorway' or 'disconnected' item in support_issues means the build
+      is NOT finished — fix it before moving on.
       The tools handle automatically: the upper half of doors/tall plants and the head of beds
       (place only the lower half / foot) and waterlogging when placing into water source blocks.
       Only chunks the player has loaded (render distance) can be read or built in.
@@ -455,19 +463,23 @@ public final class BuilderTools {
       tools.add(
          new Tool(
             "build_fence",
-            "Build a connected fence, wall, or iron-bar line/perimeter with posts, caps, terrain-following, and automatically oriented fence gates.",
+            "Build a connected fence, wall, pane or iron-bar line, perimeter, circle or arc with posts, caps, terrain-following, and automatically oriented fence gates. For round shapes always use center + radius: never compute a circle by hand.",
             Schema.object()
                .prop("from", Schema.xyz("Start corner (line if aligned on x or z, else rectangle perimeter)."), false)
                .prop("to", Schema.xyz("Opposite corner."), false)
                .prop("points", Schema.array("Polyline vertices [[x,y,z], ...] (alternative to from/to).", Schema.xyz("Vertex [x,y,z].")), false)
                .prop("closed", Schema.bool("Close polyline back to start (default false)."), false)
+               .prop("center", Schema.xyz("Centre of a circle (with radius), instead of from/to/points."), false)
+               .prop("radius", Schema.integer("Circle radius in blocks, 2..128."), false)
+               .prop("start_angle", Schema.number("Arc start as a compass bearing: 0 north, 90 east. Needs end_angle."), false)
+               .prop("end_angle", Schema.number("Arc end, clockwise from start_angle."), false)
                .prop("block", Schema.string("Fence, wall, or bars block id, e.g. minecraft:oak_fence."), true)
                .prop("height", Schema.integer("Fence/wall height in blocks (1..16, default 1)."), false)
                .prop("post_block", Schema.string("Optional corner/interval post block, e.g. minecraft:stripped_oak_log."), false)
                .prop("post_height", Schema.integer("Post height (1..16, defaults to height)."), false)
                .prop("post_interval", Schema.integer("Place a post every N blocks along segments (0 = corners/ends only)."), false)
                .prop("post_cap", Schema.string("Optional block/lantern/slab on top of posts."), false)
-               .prop("gates", Schema.array("Optional gate placements: [x,z], [x,y,z], or {pos, block?, width?, open?}.", new JsonObject()), false)
+               .prop("gates", Schema.array("Optional gate placements: [x,z], [x,y,z], or {pos, block?, width?, open?}; on a circle also {angle, ...}.", new JsonObject()), false)
                .prop("gate_block", Schema.string("Default fence gate id (auto-inferred if omitted)."), false)
                .prop("follow_terrain", Schema.bool("Snap each column y to ground surface + 1 (default false)."), false)
                .prop("origin", originArg, false)
@@ -1063,6 +1075,14 @@ public final class BuilderTools {
 
          opt.stairFix = stairFix.equals("auto");
          opt.glazingFix = GlazingRules.Mode.parse(args.string("glazing_fix", "auto"));
+         opt.doorwayFix = autoOrOff(args, "doorway_fix");
+         opt.cornerFix = autoOrOff(args, "corner_fix");
+         if (!this.areas().zones(worldKey(level)).isEmpty()) {
+            ProtectedAreas.Lookup lookup = this.areas().lookup(worldKey(level));
+            // Fences and walls reach into the cell above, so the cell under a passage is taken too.
+            opt.reserved = pos -> lookup.at(pos.getX(), pos.getY(), pos.getZ()) != null
+               || lookup.at(pos.getX(), pos.getY() + 1, pos.getZ()) != null;
+         }
          opt.ownedByUs = pos -> this.undo.placed(level.dimension(), pos);
          WorldView world = WorldView.of(level);
          CommandPlanner.Plan plan = CommandPlanner.plan(world, targets, opt);
@@ -1130,6 +1150,16 @@ public final class BuilderTools {
       }
 
       return planned.report();
+   }
+
+   /** doorway_fix and corner_fix are read but not listed in any tool: they are for scripts, not for models. */
+   private static boolean autoOrOff(Args args, String key) {
+      String value = args.string(key, "auto");
+      if (!value.equals("auto") && !value.equals("off")) {
+         throw new ToolException(key + " must be auto or off");
+      }
+
+      return value.equals("auto");
    }
 
    /** Judged on the finished plan, so supports added by the same build count. */
@@ -1771,6 +1801,11 @@ public final class BuilderTools {
    private JsonElement runCommand(Args args) throws Exception {
       String command = args.string("command").trim();
       String cmd = command.startsWith("/") ? command.substring(1) : command;
+      String refused = RawCommands.refusal(cmd);
+      if (refused != null) {
+         throw new ToolException(refused);
+      }
+
       List<String> lines = BuildQueue.startCapture();
 
       try {

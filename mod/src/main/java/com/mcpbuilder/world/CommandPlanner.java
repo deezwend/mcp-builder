@@ -10,6 +10,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -104,16 +105,34 @@ public final class CommandPlanner {
       // After the doors and gaps: a step is judged against the floors and doorways as they will be.
       List<StairRules.Fix> stairs = opt.autoConnect && opt.stairFix ? StairRules.apply(world, filtered) : List.of();
 
+      // What this build itself places. Connecting also adds neighbours whose shape changes, and the rules
+      // below must not treat those as theirs to rework.
+      Set<BlockPos> own = new LinkedHashSet<>(filtered.keySet());
+      Map<BlockPos, CommandPlanner.Target> written = new HashMap<>(filtered);
       if (opt.autoConnect) {
          // A replace filter limits which blocks get replaced; neighbours still have to connect to the new ones.
          AutoConnector.resolve(world, filtered, true);
       }
 
+      Set<BlockPos> beforeGlazing = new HashSet<>(filtered.keySet());
       List<GlazingRules.Fix> glazing = opt.autoConnect && opt.glazingFix != GlazingRules.Mode.OFF
          ? GlazingRules.apply(world, filtered, opt.glazingFix, opt.replaceFilter)
          : List.of();
+      filtered.keySet().stream().filter(pos -> !beforeGlazing.contains(pos)).forEach(own::add);
       if (!glazing.isEmpty() && opt.autoConnect) {
-         AutoConnector.resolve(world, filtered, true);
+         reconnect(world, filtered, written);
+      }
+
+      // After the windows: only what is still thin beside a door is changed. Corners come last, because a
+      // block that turns solid over a door already joins what meets there.
+      List<DoorwayRules.Fix> doorways = opt.autoConnect && opt.doorwayFix
+         ? DoorwayRules.apply(world, filtered, own, opt.ownedByUs, opt.replaceFilter)
+         : List.of();
+      List<CornerRules.Fix> corners = opt.autoConnect && opt.cornerFix
+         ? CornerRules.apply(world, filtered, own, opt.ownedByUs, opt.replaceFilter, opt.reserved)
+         : List.of();
+      if (!doorways.isEmpty() || !corners.isEmpty()) {
+         reconnect(world, filtered, written);
       }
 
       Map<BlockPos, BlockState> previous = new LinkedHashMap<>();
@@ -144,8 +163,25 @@ public final class CommandPlanner {
       List<String> seats = StairRules.seats(AutoConnector.reader(world, finished), filtered.keySet());
       return new CommandPlanner.Plan(
          commands, previous, changed, unchanged, skippedFilter, skippedUnloaded, addedParts, toPlace, neighbourUpdates, gaps.fixes(), doors,
-         incomplete, stairs, seats, glazing
+         incomplete, stairs, seats, glazing, doorways, corners
       );
+   }
+
+   /**
+    * Computes connections again after a rule changed blocks. The first pass marks what it computed as set, so
+    * that it ends up in the command; here only what was written by hand may stay as it is.
+    */
+   private static void reconnect(
+      WorldView world, Map<BlockPos, CommandPlanner.Target> filtered, Map<BlockPos, CommandPlanner.Target> written
+   ) {
+      for (Entry<BlockPos, CommandPlanner.Target> e : filtered.entrySet()) {
+         CommandPlanner.Target before = written.get(e.getKey());
+         if (before != null && before.state().getBlock() == e.getValue().state().getBlock()) {
+            e.setValue(new CommandPlanner.Target(e.getValue().state(), before.explicit()));
+         }
+      }
+
+      AutoConnector.resolve(world, filtered, true);
    }
 
    /**
@@ -401,6 +437,12 @@ public final class CommandPlanner {
       public GapRules.Mode gapFix = GapRules.Mode.PLANNED;
       /** Seal arched-window holes by placing a backing glass layer when unambiguous; see GlazingRules. */
       public GlazingRules.Mode glazingFix = GlazingRules.Mode.AUTO;
+      /** Replace thin blocks over and beside doors; see DoorwayRules. Off with autoConnect. */
+      public boolean doorwayFix = true;
+      /** Close fences, walls, bars and panes that only touch at a corner; see CornerRules. Off with autoConnect. */
+      public boolean cornerFix = true;
+      /** Cells nothing may be added to: protected passages. */
+      public Predicate<BlockPos> reserved = pos -> false;
       /** Positions an earlier build of this session placed; their slabs may still be adjusted. */
       public Predicate<BlockPos> ownedByUs = pos -> false;
       public Predicate<BlockState> replaceFilter;
@@ -411,7 +453,7 @@ public final class CommandPlanner {
       List<String> commands, Map<BlockPos, BlockState> previous, int blocks, int unchanged, int skippedByFilter, int skippedUnloaded, int addedParts,
       Map<BlockPos, CommandPlanner.Target> toPlace, Set<BlockPos> neighbourUpdates, List<GapRules.Fix> gapFixes,
       List<DoorRules.Fix> doorFixes, List<String> incompleteParts, List<StairRules.Fix> stairFixes, List<String> seats,
-      List<GlazingRules.Fix> glazingFixes
+      List<GlazingRules.Fix> glazingFixes, List<DoorwayRules.Fix> doorwayFixes, List<CornerRules.Fix> cornerFixes
    ) {
       public JsonObject toJson() {
          JsonObject o = new JsonObject();
@@ -440,6 +482,26 @@ public final class CommandPlanner {
             });
             o.addProperty("glazing_fix_count", this.glazingFixes.size());
             o.add("glazing_fixes", list);
+         }
+
+         if (!this.doorwayFixes.isEmpty()) {
+            JsonArray list = new JsonArray();
+            this.doorwayFixes.stream().limit(25).forEach(fix -> list.add(
+               "[" + fix.pos().getX() + ", " + fix.pos().getY() + ", " + fix.pos().getZ() + "] "
+                  + fix.from().typeHolder().getRegisteredName() + " at a door -> " + fix.to().typeHolder().getRegisteredName()
+            ));
+            o.addProperty("doorway_fix_count", this.doorwayFixes.size());
+            o.add("doorway_fixes", list);
+         }
+
+         if (!this.cornerFixes.isEmpty()) {
+            JsonArray list = new JsonArray();
+            this.cornerFixes.stream().limit(25).forEach(fix -> list.add(
+               "[" + fix.pos().getX() + ", " + fix.pos().getY() + ", " + fix.pos().getZ() + "] added "
+                  + fix.state().typeHolder().getRegisteredName() + " to join a diagonal step"
+            ));
+            o.addProperty("corner_fix_count", this.cornerFixes.size());
+            o.add("corner_fixes", list);
          }
 
          if (!this.doorFixes.isEmpty()) {

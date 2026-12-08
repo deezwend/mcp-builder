@@ -27,6 +27,8 @@ import net.minecraft.world.level.block.state.BlockState;
  *   <li>see-through: a closed in hole beside glass, see GlazingCheck (warning);</li>
  *   <li>door: a double door with swapped hinges, or halves that disagree (warning);</li>
  *   <li>stair: a step, flight or chair that faces the wrong way, see StairRules (warning);</li>
+ *   <li>disconnected: fences, walls, bars or panes that only touch at a corner, see CornerRules (error);</li>
+ *   <li>doorway: a thin block over or beside a door, see DoorwayRules (error);</li>
  *   <li>floating: a group of blocks that touches nothing else, which may well be intentional (warning).</li>
  * </ul>
  */
@@ -142,6 +144,23 @@ public final class SupportCheck {
          };
          out.add(issue("see-through", hole.glass(), reader.getBlockState(hole.glass()), msg));
       }
+      for (CornerRules.Gap gap : CornerRules.find(reader, solid).stream().limit(limit).toList()) {
+         String remedy = gap.corner() == null
+            ? " Free one of the two cells beside both and put the same block there."
+            : " Put the same block at " + gap.corner().toShortString() + ".";
+         out.add(issue("disconnected", gap.a(), reader.getBlockState(gap.a()), "touches the block at " + gap.b().toShortString()
+            + " only at a corner, and the game never connects diagonally." + remedy));
+      }
+
+      for (DoorwayRules.Finding finding : DoorwayRules.find(reader, solid).stream().limit(limit).toList()) {
+         BlockState state = reader.getBlockState(finding.pos());
+         out.add(finding.certain()
+            ? issue("doorway", finding.pos(), state, "a thin block at a door stands in the middle of its cell while the door "
+               + "stands at the edge, so there is a gap to see through. Use a full wall block or full glass here.")
+            : issue("door", finding.pos(), state, "bars on both sides of a door: fine for a cage. In a wall use full blocks, "
+               + "or a gap shows beside the door."));
+      }
+
       out.addAll(floating(world, reader, solid, limit));
       return out;
    }

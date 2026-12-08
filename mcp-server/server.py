@@ -38,7 +38,7 @@ from pathlib import Path
 import design
 
 SERVER_NAME = "mcpbuilder-hermes"
-SERVER_VERSION = "1.4.1"
+SERVER_VERSION = "1.5.1"
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PORT = 25590
 
@@ -64,13 +64,19 @@ build / stairs / roof / fence / fill / place -> check (lints + cross-sections) -
 Prefer the intent tools for tricky geometry:
 - stairs: builds complete staircases (facing, inverted-stair/solid support, railings, landing, headroom).
 - roof: builds gable, hip, pyramid, or shed roofs with overhangs, ridge slabs, gable walls, and eave trim.
-- fence: builds fences, walls, or bars with posts, caps, optional terrain-following, and properly oriented gates.
+- fence: builds fences, walls, panes or bars with posts, caps, optional terrain-following, and properly oriented
+  gates. Round shapes: pass center + radius (and start_angle/end_angle for an arc); never compute a circle by hand.
 - window: builds flat, arched, pointed_arch, round, or transom windows with zero see-through slits (recessed or protruding).
 - detail: trapdoor shutters, sills, cornices, planter edges and tabletops without choosing facing/half/open.
 
 Blocks use command syntax: minecraft:oak_stairs[facing=north,half=bottom].
 Only specify the properties you care about; auto_connect computes fence/wall/pane connections,
 stair corner shapes, and fence gate in_wall flags against both planned and existing neighbours.
+Thin blocks (fences, walls, panes, iron bars):
+- they never connect diagonally. Along a curve every step must share a side (mod 0.6.0 adds the missing
+  corner blocks and lists them in corner_fixes);
+- never put them over or beside a door: the door stands at the edge of its cell, they stand in the middle, and
+  a gap shows. Use a full wall block or full glass (mod 0.6.0 swaps them and lists doorway_fixes).
 
 Blueprints are top-down compass maps: layers[0] is the lowest y; in each layer
 row 0 is the NORTH edge and later rows go south (+z); character 0 is the WEST
@@ -101,8 +107,8 @@ Connections and passages (mod 0.4.0+):
 - dry_run=true on any build tool changes nothing: it returns the final block states,
   protected-passage violations and, with walk={start, targets}, whether a player gets there.
 - After building, run check and walk (check_walkability). A build with an unreachable target or any
-  'breaks', 'see-through', or 'glazing' issue is NOT finished. Fix the design; never delete a blocking block
-  without knowing what it is for.
+  'breaks', 'see-through', 'glazing', 'doorway' or 'disconnected' issue is NOT finished. Fix the design; never
+  delete a blocking block without knowing what it is for.
 - A stair step needs two free cells above it and the lowest 0.8 of a third one. A top slab
   in that third cell still blocks. stairs keeps its headroom protected; use protect for
   doorways and corridors.
@@ -658,6 +664,7 @@ def summarize_job(obj: dict) -> str:
         lines.append(format_gap_fixes(obj))
     if obj.get("glazing_fixes"):
         lines.append(format_glazing_fixes(obj))
+    lines += format_thin_fixes(obj)
     lines += format_checks(obj)
     if obj.get("support_issues"):
         lines.append(format_issues(obj["support_issues"]))
@@ -707,11 +714,11 @@ def format_walk(report: dict) -> str:
 def format_issues(issues: list) -> str:
     if not issues:
         return "support: no problems found"
-    critical = [i for i in issues if i.get("kind") in ("breaks", "see-through", "glazing")]
+    critical = [i for i in issues if i.get("kind") in ("breaks", "see-through", "glazing", "doorway", "disconnected")]
     if critical:
         lines = [
             f"BUILD NOT FINISHED - {len(critical)} critical support/window/wall issue(s) found "
-            "(fix all 'breaks', 'see-through' and 'glazing' issues before finishing):"
+            "(fix all 'breaks', 'see-through', 'glazing', 'doorway' and 'disconnected' issues before finishing):"
         ]
     else:
         lines = ["support problems ('breaks' must be fixed; 'see-through' beside glass almost always; 'gap'/'floating' if unintended):"]
@@ -731,6 +738,21 @@ def format_glazing_fixes(report: dict) -> str:
     lines = [f"arched windows sealed ({total}; glazing_fix=off keeps them):"]
     lines += [f"  {line}" for line in report.get("glazing_fixes") or []]
     return "\n".join(lines)
+
+
+def format_thin_fixes(report: dict) -> list[str]:
+    """Blocks the mod swapped at doors and corners it added to curved lines (mod 0.6.0+)."""
+    lines = []
+    if report.get("doorway_fixes"):
+        total = report.get("doorway_fix_count", len(report["doorway_fixes"]))
+        lines.append(f"thin blocks at doors replaced ({total}; a gap would show there. To have bars or panes above "
+                     "a door, put a full block directly above the door and them above that):")
+        lines += [f"  {line}" for line in report["doorway_fixes"]]
+    if report.get("corner_fixes"):
+        total = report.get("corner_fix_count", len(report["corner_fixes"]))
+        lines.append(f"diagonal steps closed ({total} block(s) added; thin blocks never connect diagonally):")
+        lines += [f"  {line}" for line in report["corner_fixes"]]
+    return lines
 
 
 def format_checks(report: dict) -> list[str]:
@@ -768,6 +790,7 @@ def format_dry_run(report: dict) -> str:
         lines.append(format_gap_fixes(report))
     if report.get("glazing_fixes"):
         lines.append(format_glazing_fixes(report))
+    lines += format_thin_fixes(report)
     lines += format_checks(report)
     if report.get("protected_violations"):
         lines.append(f"  PROTECTED PASSAGE VIOLATIONS ({report.get('protected_violation_count')}):")
@@ -983,7 +1006,8 @@ def _blueprint_world_bounds(bp: dict, origin, rotation: str) -> tuple[list[int],
 def _merge_tile_report(acc: dict, res: dict) -> None:
     if not isinstance(res, dict):
         return
-    for key in ("gap_fixes", "glazing_fixes", "door_fixes", "stair_fixes", "seats", "incomplete_parts"):
+    for key in ("gap_fixes", "glazing_fixes", "door_fixes", "stair_fixes", "seats", "incomplete_parts",
+                "doorway_fixes", "corner_fixes"):
         acc[key].extend(res.get(key) or [])
     for issue in res.get("support_issues") or []:
         sig = (issue.get("kind"), tuple(issue.get("pos") or ()))
@@ -1000,6 +1024,7 @@ def _format_tile_reports(acc: dict) -> list[str]:
         lines.append(format_gap_fixes({"gap_fixes": acc["gap_fixes"], "gap_fix_count": len(acc["gap_fixes"])}))
     if acc["glazing_fixes"]:
         lines.append(format_glazing_fixes({"glazing_fixes": acc["glazing_fixes"], "glazing_fix_count": len(acc["glazing_fixes"])}))
+    lines += format_thin_fixes({"doorway_fixes": acc["doorway_fixes"], "corner_fixes": acc["corner_fixes"]})
     lines += format_checks({
         "incomplete_parts": acc["incomplete_parts"],
         "stair_fixes": acc["stair_fixes"],
@@ -1021,7 +1046,7 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
     commands = succeeded = failed = 0
     errors = []
     acc = {
-        "gap_fixes": [], "glazing_fixes": [], "door_fixes": [], "stair_fixes": [],
+        "gap_fixes": [], "glazing_fixes": [], "door_fixes": [], "stair_fixes": [], "doorway_fixes": [], "corner_fixes": [],
         "seats": [], "incomplete_parts": [], "support_issues": [], "issue_sigs": set(),
     }
     extra = {k: v for k, v in (extra_args or {}).items() if k not in ("origin", "rotation")}
@@ -1333,7 +1358,8 @@ def require_new_mod(feature: str) -> None:
         )
 
 
-NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect", "gap_fix", "stair_fix", "glazing_fix")
+NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect", "gap_fix", "stair_fix", "glazing_fix",
+                "doorway_fix", "corner_fix")
 
 
 def _build_common_args(args):
@@ -1453,8 +1479,17 @@ def t_roof(args):
 
 
 def t_fence(args):
-    if not args.get("points") and not (args.get("from") and args.get("to")):
-        raise ToolInput("Provide either 'from' + 'to' or 'points'.")
+    if args.get("center") is not None or args.get("radius") is not None:
+        if args.get("center") is None or args.get("radius") is None:
+            raise ToolInput("A circle needs both 'center' and 'radius'.")
+        tools = http_rpc("tools/list", {}, timeout=15)
+        fence = next((t for t in (tools or {}).get("tools") or [] if t.get("name") == "build_fence"), None)
+        if "radius" not in ((fence or {}).get("inputSchema") or {}).get("properties", {}):
+            raise ToolInput(
+                "Circles need MCP Builder mod 0.6.0 or newer, and the running game has an older one. Nothing was sent."
+            )
+    elif not args.get("points") and not (args.get("from") and args.get("to")):
+        raise ToolInput("Provide 'from' + 'to', 'points', or 'center' + 'radius'.")
     return _forward_build_tool("build_fence", args, ("block",))
 
 
@@ -1601,7 +1636,7 @@ def t_build(args):
         deadline = time.time() + wait_seconds
         done = 0
         acc = {
-            "gap_fixes": [], "glazing_fixes": [], "door_fixes": [], "stair_fixes": [],
+            "gap_fixes": [], "glazing_fixes": [], "door_fixes": [], "stair_fixes": [], "doorway_fixes": [], "corner_fixes": [],
             "seats": [], "incomplete_parts": [], "support_issues": [], "issue_sigs": set(),
         }
         for dy, dz, layers in tiles:
@@ -1699,6 +1734,18 @@ def t_build(args):
             f"{fix_note}{blueprint_lint_text(bp, 8)}")
 
 
+def unquote_palette(palette: dict) -> dict:
+    """Some clients (Antigravity) send palette keys in an extra pair of quotes, '"."' for '.'."""
+    out = {}
+    for key, state in palette.items():
+        if isinstance(key, str) and len(key) == 3 and key[0] == key[2] and key[0] in "\"'":
+            key = key[1]
+        if key in out and out[key] != state:
+            raise ToolInput(f"Palette defines {key!r} twice with different blocks.")
+        out[key] = state
+    return out
+
+
 def blueprint_from_args(args) -> dict:
     bp_path = args.get("blueprint_file")
     if bp_path:
@@ -1707,6 +1754,7 @@ def blueprint_from_args(args) -> dict:
     layers = args.get("layers")
     if not isinstance(palette, dict) or not isinstance(layers, list):
         raise ToolInput("Provide 'blueprint_file' or both 'palette' (char->state) and 'layers'.")
+    palette = unquote_palette(palette)
     for ch, st in palette.items():
         if not isinstance(ch, str) or len(ch) != 1:
             raise ToolInput(f"Palette keys must be single characters, got {ch!r}.")
@@ -2208,18 +2256,22 @@ TOOLS = [
     },
     {
         "name": "fence",
-        "description": "Build a connected fence, wall, or iron-bar line/perimeter/polyline with optional corner/interval posts, post caps, terrain following, and automatically oriented fence gates.",
+        "description": "Build a connected fence, wall, pane or iron-bar line, perimeter, polyline, circle or arc with optional corner/interval posts, post caps, terrain following, and automatically oriented fence gates. For round shapes always pass center + radius: never compute a circle by hand.",
         "inputSchema": _schema({
             "from": XYZ, "to": XYZ,
             "points": {"type": "array", "items": XYZ, "description": "Polyline vertices [[x,y,z],...] (alternative to from/to)."},
             "closed": {"type": "boolean", "default": False},
-            "block": {"type": "string", "description": "Fence, wall, or bars id, e.g. minecraft:oak_fence."},
+            "center": {**XYZ, "description": "Centre of a circle (with radius), instead of from/to/points."},
+            "radius": {"type": "integer", "minimum": 2, "maximum": 128, "description": "Circle radius in blocks."},
+            "start_angle": {"type": "number", "description": "Arc start as a compass bearing: 0 north, 90 east. Needs end_angle."},
+            "end_angle": {"type": "number", "description": "Arc end, clockwise from start_angle."},
+            "block": {"type": "string", "description": "Fence, wall, pane or bars id, e.g. minecraft:oak_fence."},
             "height": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
             "post_block": {"type": "string", "description": "Optional post block at corners/intervals."},
             "post_height": {"type": "integer", "minimum": 1, "maximum": 16},
             "post_interval": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
             "post_cap": {"type": "string", "description": "Optional cap block (e.g. lantern or slab) on top of posts."},
-            "gates": {"type": "array", "items": {}, "description": "Gate placements: [x,z], [x,y,z], or {pos,block?,width?,open?}."},
+            "gates": {"type": "array", "items": {}, "description": "Gate placements: [x,z], [x,y,z], or {pos,block?,width?,open?}; on a circle also {angle,...}."},
             "gate_block": {"type": "string", "description": "Optional default fence gate id (auto-inferred if omitted)."},
             "follow_terrain": {"type": "boolean", "default": False},
             "origin": XYZ, "rotation": ROT,
@@ -2400,7 +2452,7 @@ TOOLS += [
     },
     {
         "name": "support",
-        "description": "Check a built box with the game's own rules and block shapes: blocks that cannot stay (breaks), see-through window/arch/wall holes, mixed glass/pane windows, swapped double doors, backwards stairs, fences/walls/torches hovering over bottom slabs, and loose floating groups.",
+        "description": "Check a built box with the game's own rules and block shapes: blocks that cannot stay (breaks), see-through window/arch/wall holes, thin blocks over or beside doors (doorway), fences/walls/panes that only touch at a corner (disconnected), mixed glass/pane windows, swapped double doors, backwards stairs, fences/walls/torches hovering over bottom slabs, and loose floating groups.",
         "inputSchema": _schema({"from": XYZ, "to": XYZ}, ["from", "to"]),
         "handler": t_support,
     },
@@ -2428,6 +2480,14 @@ for _tool in TOOLS:
             "type": "boolean", "default": True, "description": "Keep the headroom free in later builds."}
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
+
+# The mod accepts these from scripts. A model is not offered them and cannot pass them through: when its design
+# leaves a gap it is the design that has to change.
+SCRIPT_ONLY_ARGS = ("doorway_fix", "corner_fix")
+
+
+def model_args(args: dict) -> dict:
+    return {k: v for k, v in args.items() if k not in SCRIPT_ONLY_ARGS}
 
 
 # --------------------------------------------------------------------------- #
@@ -2497,7 +2557,7 @@ def handle(msg):
         ]})
     if method == "tools/call":
         name = str(params.get("name") or "")
-        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        args = model_args(params.get("arguments") if isinstance(params.get("arguments"), dict) else {})
         tool = TOOL_MAP.get(name)
         if not tool:
             return send_result(rid, tool_text(f"Unknown tool: {name}", True))

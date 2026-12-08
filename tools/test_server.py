@@ -416,5 +416,54 @@ except server.ToolInput:
     check("old mod: window is refused without sending", not sent, sent)
 server.mod_tool = orig_mod_tool
 
+# Thin blocks (mod 0.6.0): options reach the mod, fixes and the new issue kinds are shown.
+server.mod_tool = fake_tool
+mod_tools.append("check_walkability")
+sent.clear()
+replies = []
+real_send = server.send_result
+server.send_result = lambda rid, result: replies.append(result)
+server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+    "name": "fill", "arguments": {**fill, "corner_fix": "off", "doorway_fix": "off", "gap_fix": "off"}}})
+server.send_result = real_send
+check("a model cannot switch off corner or doorway fixes, other options still pass",
+      sent and "corner_fix" not in sent[-1][1] and "doorway_fix" not in sent[-1][1] and sent[-1][1].get("gap_fix") == "off",
+      (sent, replies))
+check("no tool offers corner_fix or doorway_fix",
+      not any(k in t["inputSchema"]["properties"] for t in server.TOOLS for k in ("corner_fix", "doorway_fix")))
+
+quoted = server.blueprint_from_args({"palette": {'"."': "minecraft:air", "'#'": "minecraft:stone", "o": "minecraft:glass"},
+                                     "layers": [[".#o"]]})
+check("quoted palette keys are read as the character", sorted(quoted["palette"]) == ["#", ".", "o"], quoted["palette"])
+try:
+    server.blueprint_from_args({"palette": {"#": "minecraft:stone", '"#"': "minecraft:dirt"}, "layers": [["#"]]})
+    check("a character defined twice differently is refused", False, "no error")
+except server.ToolInput:
+    check("a character defined twice differently is refused", True)
+
+shown = "\n".join(server.format_thin_fixes({"corner_fixes": ["[1, 0, 1] added x"], "doorway_fixes": ["[0, 2, 0] y"]}))
+check("corner and doorway fixes are listed", "[1, 0, 1] added x" in shown and "[0, 2, 0] y" in shown, shown)
+for kind in ("doorway", "disconnected"):
+    text = server.format_issues([{"kind": kind, "pos": [0, 0, 0], "block": "minecraft:iron_bars", "message": "m"}])
+    check(f"a '{kind}' issue means the build is not finished", "BUILD NOT FINISHED" in text, text)
+
+circle = {"center": [0, 0, 0], "radius": 6, "block": "minecraft:oak_fence"}
+sent.clear()
+try:
+    server.t_fence(circle)
+    check("old mod: a circle is refused", False, "no error")
+except server.ToolInput:
+    check("old mod: a circle is refused without sending", not sent, sent)
+
+server.http_rpc = lambda method, params=None, timeout=0: {"tools": [
+    {"name": "check_walkability"},
+    {"name": "build_fence", "inputSchema": {"properties": {"center": {}, "radius": {}}}}]}
+sent.clear()
+server.t_fence({**circle, "start_angle": 270, "end_angle": 90})
+check("a circle is forwarded to build_fence with its angles",
+      sent and sent[0][0] == "build_fence" and sent[0][1]["radius"] == 6 and sent[0][1]["end_angle"] == 90, sent)
+server.mod_tool = orig_mod_tool
+server.http_rpc = fake_rpc
+
 print(f"{failures} failure(s)")
 sys.exit(1 if failures else 0)

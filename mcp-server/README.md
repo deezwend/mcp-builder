@@ -128,6 +128,30 @@ Merdiven kuralı: her basamağın üstünde 2 boş blok ve üçüncü bloğun al
 `walk` herhangi bir yoldan ulaşılabiliyorsa geçer. Belirli bir kapıyı sınamak için başlangıç ve hedefi o
 kapının iki yanına koyun, `margin` değerini küçük tutun.
 
+### Mod 0.6.0 ile gelenler (sunucu 1.5.0)
+
+Oyun çit, duvar, cam panel ve demir parmaklığı **çaprazdan bağlamaz**. Kapı ise hücrenin kenarında, bu ince
+bloklar ortasında durur; yan yana ya da üst üste gelince boşluk görünür.
+
+- **Köşe kapatma (`corner_fix`, varsayılan `auto`):** bir hat yalnız çaprazdan değiyorsa araya aynı bloktan
+  bir köşe koyulur (`corner_fixes`). Altında zemin olan hücre, ikisi de uygunsa iç taraf seçilir. İki tek direk
+  (masa ayağı), korumalı geçit ve `replace_filter` dışındaki hücreler değişmez.
+- **Kapı çevresi (`doorway_fix`, varsayılan `auto`):** kapının üstündeki ve yanındaki cam panel aynı renk tam
+  cama, parmaklık/çit/duvar bloğu çevredeki duvar bloğuna döner (`doorway_fixes`). Parmaklıktan kafes, çit
+  hattındaki kapı ve duvarın üstünden geçen korkuluk korunur.
+- İkisi de yalnız o inşanın (ve bu oturumda daha önce konan) bloklarını değiştirir; `auto_connect=false` ikisini
+  de kapatır.
+- **Modeller bu iki seçeneği göremez ve geçiremez (0.6.1 / 1.5.1):** hiçbir araç listelemez, sunucu model
+  çağrısından ayıklar. Betikler moda doğrudan `corner_fix` / `doorway_fix` = `off` gönderebilir. Kapı üstünde
+  parmaklık isteniyorsa kapının hemen üstüne tam blok, parmaklık onun üstüne konur.
+- `build`/`preview` palet anahtarındaki fazladan tırnağı (`'"."'`, Antigravity) karakter olarak okur.
+- **Daire ve yay:** `fence` aracına `center` + `radius` verin; yay için `start_angle` / `end_angle` (pusula:
+  0 kuzey, 90 doğu, saat yönünde). Kapı için `{"angle": 180}`.
+- `check`/`support` eski yapılarda da `disconnected` ve `doorway` bildirir; ikisi de "BUILD NOT FINISHED" sayılır.
+- `command` ile kapı, çit, çit kapısı, duvar, panel ya da parmaklığın ham `setblock`/`fill` komutu gönderilmez.
+
+Oyunda deneme senaryoları: [GEMINI_TEST.md](../GEMINI_TEST.md).
+
 ## Şekil derleyici (`mcshape/`)
 
 Gerçek bir yapıyı katı şekillerle tarif edip bloklara çevirir. Hazır bina şablonu içermez.

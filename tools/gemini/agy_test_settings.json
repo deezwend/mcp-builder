@@ -1,0 +1,22 @@
+{
+  "toolPermission": "request-review",
+  "artifactReviewPolicy": "asks-for-review",
+  "permissions": {
+    "allow": [
+      "mcp(mc/*)",
+      "mcp(mc/status)", "mcp(mc/scene)", "mcp(mc/blocks)", "mcp(mc/preview)", "mcp(mc/build)", "mcp(mc/stairs)",
+      "mcp(mc/roof)", "mcp(mc/fence)", "mcp(mc/window)", "mcp(mc/detail)", "mcp(mc/fill)", "mcp(mc/place)",
+      "mcp(mc/check)", "mcp(mc/support)", "mcp(mc/screenshot)", "mcp(mc/verify)", "mcp(mc/walk)", "mcp(mc/scan)",
+      "mcp(mc/inspect)", "mcp(mc/job)", "mcp(mc/undo)", "mcp(mc/protect)", "mcp(mc/command)"
+    ],
+    "deny": [
+      "command(*)",
+      "write_file(*)",
+      "mcp(aternos/*)",
+      "mcp(blender/*)",
+      "mcp(obsidian/*)",
+      "mcp(skinforge/*)",
+      "mcp(yks-komutan/*)"
+    ]
+  }
+}

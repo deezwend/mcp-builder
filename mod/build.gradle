@@ -3,7 +3,7 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.148'
 }
 
-version = '0.5.4'
+version = '0.6.1'
 group = 'com.mcpbuilder'
 
 base {
@@ -12,18 +12,34 @@ base {
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(25)
 
+// Development only: opens a test world by itself for automated runs. Not part of the jar.
+sourceSets {
+    testboot {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+
 neoForge {
     version = '26.3.0.94'
+    addModdingDependenciesTo sourceSets.testboot
 
     runs {
         client {
             client()
+        }
+        // gradlew runTestClient: a second, separate game for automated tests (see run/config for its port).
+        testClient {
+            client()
+            systemProperty 'mcpbuilder.testworld', 'true'
+            jvmArgument '-Xmx2G'
         }
     }
 
     mods {
         mcpbuilder {
             sourceSet sourceSets.main
+            sourceSet sourceSets.testboot
         }
     }
 }

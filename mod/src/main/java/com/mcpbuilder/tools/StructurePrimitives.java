@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import com.mcpbuilder.mcp.ToolException;
 import com.mcpbuilder.walk.ProtectedAreas;
 import com.mcpbuilder.world.CommandPlanner;
+import com.mcpbuilder.world.Rings;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -483,7 +484,15 @@ final class StructurePrimitives {
 
       List<BlockPos> waypoints = new ArrayList<>();
       boolean closed = args.bool("closed", false);
-      if (args.has("points")) {
+      boolean round = args.has("center") || args.has("radius");
+      if (round) {
+         if (!args.has("center") || !args.has("radius")) {
+            throw new ToolException("A circle needs both 'center' and 'radius'.");
+         }
+         if (args.has("points") || args.has("from") || args.has("to")) {
+            throw new ToolException("Give either a circle (center, radius) or from/to/points, not both.");
+         }
+      } else if (args.has("points")) {
          JsonArray pts = args.array("points");
          if (pts.size() < 2) {
             throw new ToolException("'points' must contain at least 2 positions");
@@ -511,13 +520,44 @@ final class StructurePrimitives {
             closed = true;
          }
       } else {
-         throw new ToolException("Provide either 'from' + 'to' or 'points'.");
+         throw new ToolException("Provide 'from' + 'to', 'points', or 'center' + 'radius'.");
       }
 
       List<FenceCell> path = new ArrayList<>();
       Map<Long, Integer> pathByXZ = new LinkedHashMap<>();
-      int segCount = closed ? waypoints.size() : waypoints.size() - 1;
+      int segCount = round ? 0 : closed ? waypoints.size() : waypoints.size() - 1;
       int totalSteps = 0;
+
+      // Straight pieces of a circle, by column: the only places a gate can stand in it.
+      Map<Long, Character> straight = new LinkedHashMap<>();
+      BlockPos center = round ? args.pos("center") : null;
+      int radius = round ? args.integer("radius", 0) : 0;
+      if (round) {
+         if (radius < 2 || radius > 128) {
+            throw new ToolException("'radius' must be between 2 and 128");
+         }
+         boolean partial = args.has("start_angle") || args.has("end_angle");
+         if (partial && !(args.has("start_angle") && args.has("end_angle"))) {
+            throw new ToolException("An arc needs both 'start_angle' and 'end_angle'.");
+         }
+         List<Rings.Cell> cells = partial
+            ? Rings.arc(radius, args.number("start_angle", 0), args.number("end_angle", 0))
+            : Rings.ring(radius);
+         for (int k = 0; k < cells.size(); k++) {
+            Rings.Cell c = cells.get(k);
+            int x = center.getX() + c.x();
+            int z = center.getZ() + c.z();
+            // Without an interval: posts at the ends of an arc, at the four compass points of a full circle.
+            boolean marked = partial ? k == 0 || k == cells.size() - 1 : postInterval == 0 && (c.x() == 0 || c.z() == 0);
+            boolean isPost = hasDistinctPosts && (marked || postInterval > 0 && k % postInterval == 0);
+            char line = Rings.straight(cells, c.x(), c.z());
+            if (line != 0) {
+               straight.put(packXZ(x, z), line);
+            }
+            pathByXZ.put(packXZ(x, z), path.size());
+            path.add(new FenceCell(x, center.getY(), z, line != 0 ? line : Math.abs(c.z()) >= Math.abs(c.x()) ? 'X' : 'Z', isPost));
+         }
+      }
 
       for (int s = 0; s < segCount; s++) {
          BlockPos p0 = waypoints.get(s);
@@ -583,11 +623,16 @@ final class StructurePrimitives {
                }
             } else if (ge.isJsonObject()) {
                JsonObject obj = ge.getAsJsonObject();
-               if (!obj.has("pos")) {
-                  throw new ToolException("gates[" + i + "] object needs 'pos'");
+               boolean byAngle = round && obj.has("angle");
+               if (!byAngle && !obj.has("pos")) {
+                  throw new ToolException("gates[" + i + "] object needs 'pos'" + (round ? " or 'angle'" : ""));
                }
-               JsonArray pArr = obj.getAsJsonArray("pos");
-               if (pArr.size() == 2) {
+               JsonArray pArr = byAngle ? new JsonArray() : obj.getAsJsonArray("pos");
+               if (byAngle) {
+                  double angle = Math.toRadians(obj.get("angle").getAsDouble());
+                  gx = center.getX() + (int)Math.round(radius * Math.sin(angle));
+                  gz = center.getZ() - (int)Math.round(radius * Math.cos(angle));
+               } else if (pArr.size() == 2) {
                   gx = pArr.get(0).getAsInt();
                   gz = pArr.get(1).getAsInt();
                } else if (pArr.size() == 3) {
@@ -630,6 +675,27 @@ final class StructurePrimitives {
                }
             }
 
+            int step = 1;
+            if (round) {
+               FenceCell best = null;
+               long bestDist = Long.MAX_VALUE;
+               for (FenceCell cell : path) {
+                  long d = (long)(cell.x - gx) * (cell.x - gx) + (long)(cell.z - gz) * (cell.z - gz);
+                  if (straight.containsKey(packXZ(cell.x, cell.z)) && d < bestDist) {
+                     bestDist = d;
+                     best = cell;
+                  }
+               }
+               if (best == null) {
+                  throw new ToolException("gates[" + i + "]: this circle has no straight piece for a gate; use a larger radius.");
+               }
+               nearest = best;
+               gx = best.x;
+               gz = best.z;
+               long next = packXZ(gx + (best.axis == 'X' ? 1 : 0), gz + (best.axis == 'Z' ? 1 : 0));
+               step = straight.containsKey(next) ? 1 : -1;
+            }
+
             char axis = nearest.axis;
             Direction gateFacing = axis == 'X' ? Direction.NORTH : Direction.EAST;
             CommandPlanner.Target gateTarget = withProp(
@@ -638,8 +704,8 @@ final class StructurePrimitives {
             int baseGateY = gy != null ? gy : nearest.y;
 
             for (int w = 0; w < gWidth; w++) {
-               int wx = gx + (axis == 'X' ? w : 0);
-               int wz = gz + (axis == 'Z' ? w : 0);
+               int wx = gx + (axis == 'X' ? w * step : 0);
+               int wz = gz + (axis == 'Z' ? w * step : 0);
                long gKey = packXZ(wx, wz);
                gatePlacements.put(gKey, new GateSpec(wx, baseGateY, wz, gateTarget));
                if (!pathByXZ.containsKey(gKey)) {

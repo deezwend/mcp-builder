@@ -464,7 +464,7 @@ public final class GlazingRules {
       return new SideScore(ceilingCols, doorScore, wallHit);
    }
 
-   private static BlockState toFullGlassState(BlockState state) {
+   static BlockState toFullGlassState(BlockState state) {
       String id = GlazingCheck.toFullGlassId(state);
       if (id == null) {
          return null;

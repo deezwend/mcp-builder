@@ -26,7 +26,7 @@ import java.util.concurrent.Executors;
 
 public class McpHttpServer {
    private static final String SERVER_NAME = "minecraft-mcp-builder";
-   private static final String SERVER_VERSION = "0.5.4";
+   private static final String SERVER_VERSION = "0.6.1";
    private static final String LATEST_PROTOCOL = "2025-06-18";
    private static final Set<String> SUPPORTED_PROTOCOLS = Set.of("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05");
    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
