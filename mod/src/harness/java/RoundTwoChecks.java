@@ -207,7 +207,9 @@ final class RoundTwoChecks {
             world.blocks.put(at(x, -1, z), FakeWorld.target("minecraft:stone").state());
          }
       }
-      world.build(wanted, FakeWorld.options(true));
+      CommandPlanner.Options opt = FakeWorld.options(true);
+      opt.glazingFix = com.mcpbuilder.world.GlazingRules.Mode.OFF;
+      world.build(wanted, opt);
       return SupportCheck.check(world, Map.of(), wanted.keySet(), 20).stream().filter(i -> i.kind().equals("see-through")).toList();
    }
 
@@ -453,7 +455,9 @@ final class RoundTwoChecks {
             world.blocks.put(at(x, -1, z), FakeWorld.target("minecraft:stone").state());
          }
       }
-      world.build(wanted, FakeWorld.options(true));
+      CommandPlanner.Options opt = FakeWorld.options(true);
+      opt.glazingFix = com.mcpbuilder.world.GlazingRules.Mode.OFF;
+      world.build(wanted, opt);
       return SupportCheck.check(world, Map.of(), wanted.keySet(), 20).stream().filter(i -> i.kind().equals("see-through")).toList();
    }
 

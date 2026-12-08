@@ -170,7 +170,7 @@ def orientation_note(ident: str) -> str | None:
 # --------------------------------------------------------------------------- #
 GUIDE = {
     "overview": """\
-DESIGN GUIDE (topics: overview, compass, stairs, roofs, interior, furniture, lighting, materials)
+DESIGN GUIDE (topics: overview, compass, stairs, roofs, windows, interior, furniture, lighting, materials)
 1. Plan on a compass map: top row = north, right = east. Get the build rotation from status;
    it turns the whole design (blocks and facings) toward the player.
 2. Build in this order: foundation -> walls/floors -> roof -> openings (doors, windows) ->
@@ -256,6 +256,15 @@ MATERIALS
 - Frame walls with logs at corners and every 4-6 blocks; recess windows by 1 block for depth.
 - Foundation of stone 1 block wider than the walls; roof different color from walls.
 - Mix textures in large surfaces (stone_bricks + cracked/mossy variants) instead of one flat block.""",
+    "windows": """\
+WINDOWS & ARCHES
+- NEVER put arch stairs or slabs in the same 1-block-thick wall layer as glass: neither glass_pane nor
+  full glass seals the empty 1/4 corner inside a stair cell, leaving see-through holes into the room.
+- Use the `window` tool (recessed: arch in wall + full glass 1 block inward; protruding: full glazing in
+  wall + arch trim 1 block outward), or build both layers explicitly.
+- Never mix glass_pane and full glass in the same window opening (causes a jagged depth step).
+- Decorative rosettes/cutouts made of stairs or slabs in a 1-block wall need a solid or glass backing
+  layer 1 block behind them (or protruding trim 1 block outward) so they do not leave through-holes.""",
 }
 
 
@@ -1024,6 +1033,9 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
             note(f"{_name(parse_state(grid[lower])[0])} at {w(lower)} ends short of the top slab above it "
                  f"({grid[upper]}), leaving a 0.5 block gap; {remedy}")
 
+    for msg in _window_and_wall_notes(grid, w, assume_air):
+        note(msg)
+
     for (facing, _y), cells in sorted(backwards.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         cells.sort()
         sample = ", ".join(str(w(c)) for c in cells[:3]) + (" ..." if len(cells) > 3 else "")
@@ -1034,6 +1046,131 @@ def lint(grid: dict, origin=(0, 0, 0), assume_air: bool = False, max_items: int 
     if lighting:
         out += _lighting_notes(grid, w, max(2, max_items - len(out)), assume_air)
     return out
+
+
+def _is_glass_pane(s: str | None) -> bool:
+    if s is None or is_air(s):
+        return False
+    n = _name(parse_state(s)[0])
+    return n.endswith("glass_pane") or n == "iron_bars"
+
+
+def _is_full_glass(s: str | None) -> bool:
+    if s is None or is_air(s):
+        return False
+    n = _name(parse_state(s)[0])
+    return n == "glass" or n.endswith(("_stained_glass", "_tinted_glass"))
+
+
+def _cell_open(grid: dict, p, assume_air: bool) -> bool:
+    s = grid.get(p)
+    return is_air(s) if s is not None else assume_air
+
+
+def _cell_solid_or_frame(grid: dict, p) -> bool:
+    s = grid.get(p)
+    return s is not None and not is_air(s)
+
+
+def _window_and_wall_notes(grid: dict, w, assume_air: bool) -> list[str]:
+    """Catch 1-block wall arch/glass holes, mixed glass/pane windows, and embedded stair/slab slits."""
+    notes: list[str] = []
+    mixed_seen: set = set()
+    cutout_seen: set = set()
+    planes = ((("east", "west"), DIRS["south"]), (("north", "south"), DIRS["east"]))
+
+    for p in sorted(grid):
+        s = grid[p]
+        if is_air(s):
+            continue
+        ident, props = parse_state(s)
+        fam = family(ident)
+
+        # Rule D: glass_pane horizontally adjacent to a door (panes never connect to doors)
+        if _is_glass_pane(s) and _name(ident) != "iron_bars":
+            for d_name in ("north", "south", "east", "west"):
+                q = _add(p, DIRS[d_name])
+                qs = grid.get(q)
+                if qs is not None and not is_air(qs):
+                    qi, _ = parse_state(qs)
+                    if family(qi) == "door":
+                        notes.append(
+                            f"glass_pane at {w(p)} sits beside a door ({_name(qi)}) at {w(q)}; panes never "
+                            "connect to doors and leave a vertical gap. Use full glass or place a full block jamb between them."
+                        )
+                        break
+
+        # Rule B: mixed glass_pane + full glass in the same window
+        if _is_glass_pane(s) and _name(ident) != "iron_bars" and p not in mixed_seen:
+            for d in DIRS.values():
+                q = _add(p, d)
+                qs = grid.get(q)
+                if _is_full_glass(qs):
+                    mixed_seen.add(p)
+                    mixed_seen.add(q)
+                    notes.append(
+                        f"window at {w(p)} mixes {_name(ident)} with full glass ({_name(parse_state(qs)[0])}) at "
+                        f"{w(q)}; use one glass type consistently to avoid a jagged depth step."
+                    )
+                    break
+
+        # Rule A: glass/pane beside a stair/slab cutout in the same 1-block wall layer
+        if _is_glass_pane(s) or _is_full_glass(s):
+            for u_dirs, perp in planes:
+                if not (_cell_open(grid, _add(p, perp), assume_air)
+                        and _cell_open(grid, _add(p, perp, -1), assume_air)):
+                    continue
+                for d_name in ("up", "down", u_dirs[0], u_dirs[1]):
+                    q = _add(p, DIRS[d_name])
+                    if q in cutout_seen:
+                        continue
+                    qs = grid.get(q)
+                    if qs is None or is_air(qs):
+                        continue
+                    qi, qp = parse_state(qs)
+                    qf = family(qi)
+                    if qf not in ("stairs", "slab"):
+                        continue
+                    if qf == "slab" and qp.get("type") == "double":
+                        continue
+                    if not (_cell_open(grid, _add(q, perp), assume_air)
+                            and _cell_open(grid, _add(q, perp, -1), assume_air)):
+                        continue
+                    if qf == "stairs":
+                        half = qp.get("half", "bottom")
+                        sf = qp.get("facing", "north")
+                        if d_name == "up" and half != "bottom":
+                            continue
+                        if d_name == "down" and half != "top":
+                            continue
+                        if d_name in u_dirs and sf == OPPOSITE[d_name]:
+                            continue
+                    cutout_seen.add(q)
+                    notes.append(
+                        f"window/arch cutout at {w(q)} ({_name(qi)}) sits in the same 1-block wall layer as "
+                        f"{_name(ident)} at {w(p)} with no backing; neither panes nor full glass seal a stair/slab "
+                        "corner. Use the window tool, put full glass 1 block behind the arch, or move the stairs 1 block outward."
+                    )
+
+        # Rule C: non-glass stair/slab embedded in a 1-block wall (rosette/trim leaving through-holes)
+        if p not in cutout_seen and fam in ("stairs", "slab") and not (fam == "slab" and props.get("type") == "double"):
+            for u_dirs, perp in planes:
+                if not (_cell_open(grid, _add(p, perp), assume_air)
+                        and _cell_open(grid, _add(p, perp, -1), assume_air)):
+                    continue
+                up_ok = _cell_solid_or_frame(grid, _add(p, DIRS["up"]))
+                down_ok = _cell_solid_or_frame(grid, _add(p, DIRS["down"]))
+                side_ok = (_cell_solid_or_frame(grid, _add(p, DIRS[u_dirs[0]]))
+                           or _cell_solid_or_frame(grid, _add(p, DIRS[u_dirs[1]])))
+                if up_ok and down_ok and side_ok:
+                    cutout_seen.add(p)
+                    notes.append(
+                        f"{_name(ident)} embedded in 1-block wall at {w(p)} has open air on both sides and leaves a "
+                        "through-wall hole; add a solid/glass backing layer 1 block behind or move the trim 1 block outward."
+                    )
+                    break
+
+    return notes
 
 
 # --------------------------------------------------------------------------- #

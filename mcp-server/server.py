@@ -38,7 +38,7 @@ from pathlib import Path
 import design
 
 SERVER_NAME = "mcpbuilder-hermes"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.1"
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PORT = 25590
 
@@ -65,6 +65,7 @@ Prefer the intent tools for tricky geometry:
 - stairs: builds complete staircases (facing, inverted-stair/solid support, railings, landing, headroom).
 - roof: builds gable, hip, pyramid, or shed roofs with overhangs, ridge slabs, gable walls, and eave trim.
 - fence: builds fences, walls, or bars with posts, caps, optional terrain-following, and properly oriented gates.
+- window: builds flat, arched, pointed_arch, round, or transom windows with zero see-through slits (recessed or protruding).
 - detail: trapdoor shutters, sills, cornices, planter edges and tabletops without choosing facing/half/open.
 
 Blocks use command syntax: minecraft:oak_stairs[facing=north,half=bottom].
@@ -85,6 +86,9 @@ Facing cheat sheet (more in blocks describe):
   facing=north. half=top = upside-down.
 - doors / fence gates: facing = the direction you walk through (perpendicular to fence line).
 - slabs: use type=top or double under fences, doors, torches, beds, or furniture (type=bottom leaves a 0.5 gap).
+- windows & arches: NEVER place arch stairs or slabs in the same 1-block wall layer as glass (neither panes
+  nor full glass seal a stair cutout) and never mix glass_pane with full glass. Use `window`, put full glass
+  1 block behind the arch, or move decorative arch/rosette stairs 1 block outward as exterior trim.
 - wall torches, ladders, wall signs: facing points AWAY from the supporting wall.
 - chests, furnaces, barrels: facing = where the front looks. Beds: foot -> head.
 Lighting: monsters spawn only where block light is 0. Never aim for a higher level or place lamps on
@@ -96,8 +100,9 @@ Connections and passages (mod 0.4.0+):
 - Before building anything with rooms or stairs, write down the places that must be reachable.
 - dry_run=true on any build tool changes nothing: it returns the final block states,
   protected-passage violations and, with walk={start, targets}, whether a player gets there.
-- After building, run walk (check_walkability). A build with an unreachable target is NOT
-  finished. Fix the design; never delete a blocking block without knowing what it is for.
+- After building, run check and walk (check_walkability). A build with an unreachable target or any
+  'breaks', 'see-through', or 'glazing' issue is NOT finished. Fix the design; never delete a blocking block
+  without knowing what it is for.
 - A stair step needs two free cells above it and the lowest 0.8 of a third one. A top slab
   in that third cell still blocks. stairs keeps its headroom protected; use protect for
   doorways and corridors.
@@ -651,6 +656,8 @@ def summarize_job(obj: dict) -> str:
         lines.append(format_door_fixes(obj))
     if obj.get("gap_fixes"):
         lines.append(format_gap_fixes(obj))
+    if obj.get("glazing_fixes"):
+        lines.append(format_glazing_fixes(obj))
     lines += format_checks(obj)
     if obj.get("support_issues"):
         lines.append(format_issues(obj["support_issues"]))
@@ -700,8 +707,15 @@ def format_walk(report: dict) -> str:
 def format_issues(issues: list) -> str:
     if not issues:
         return "support: no problems found"
-    lines = ["support problems ('breaks' must be fixed; 'see-through' beside glass almost always; 'gap'/'floating' if unintended):"]
-    lines += [f"  {i.get('kind'):<8} {i.get('pos')} {i.get('block')}: {i.get('message')}" for i in issues]
+    critical = [i for i in issues if i.get("kind") in ("breaks", "see-through", "glazing")]
+    if critical:
+        lines = [
+            f"BUILD NOT FINISHED - {len(critical)} critical support/window/wall issue(s) found "
+            "(fix all 'breaks', 'see-through' and 'glazing' issues before finishing):"
+        ]
+    else:
+        lines = ["support problems ('breaks' must be fixed; 'see-through' beside glass almost always; 'gap'/'floating' if unintended):"]
+    lines += [f"  {i.get('kind'):<11} {i.get('pos')} {i.get('block')}: {i.get('message')}" for i in issues]
     return "\n".join(lines)
 
 
@@ -709,6 +723,13 @@ def format_gap_fixes(report: dict) -> str:
     total = report.get("gap_fix_count", len(report.get("gap_fixes") or []))
     lines = [f"gaps closed ({total} slab(s) made double; gap_fix=off keeps them):"]
     lines += [f"  {line}" for line in report.get("gap_fixes") or []]
+    return "\n".join(lines)
+
+
+def format_glazing_fixes(report: dict) -> str:
+    total = report.get("glazing_fix_count", len(report.get("glazing_fixes") or []))
+    lines = [f"arched windows sealed ({total}; glazing_fix=off keeps them):"]
+    lines += [f"  {line}" for line in report.get("glazing_fixes") or []]
     return "\n".join(lines)
 
 
@@ -745,6 +766,8 @@ def format_dry_run(report: dict) -> str:
         lines.append(format_door_fixes(report))
     if report.get("gap_fixes"):
         lines.append(format_gap_fixes(report))
+    if report.get("glazing_fixes"):
+        lines.append(format_glazing_fixes(report))
     lines += format_checks(report)
     if report.get("protected_violations"):
         lines.append(f"  PROTECTED PASSAGE VIOLATIONS ({report.get('protected_violation_count')}):")
@@ -943,6 +966,52 @@ def tile_blueprint(bp: dict, max_cells: int):
     return tiles
 
 
+def _blueprint_world_bounds(bp: dict, origin, rotation: str) -> tuple[list[int], list[int]]:
+    _, sx, sy, sz = blueprint_stats(bp)
+    ox, oy, oz = origin
+    xs, ys, zs = [], [], []
+    for dx in (0, max(0, sx - 1)):
+        for dy in (0, max(0, sy - 1)):
+            for dz in (0, max(0, sz - 1)):
+                rx, ry, rz = _rotate_offset(dx, dy, dz, rotation)
+                xs.append(ox + rx)
+                ys.append(oy + ry)
+                zs.append(oz + rz)
+    return [min(xs), min(ys), min(zs)], [max(xs), max(ys), max(zs)]
+
+
+def _merge_tile_report(acc: dict, res: dict) -> None:
+    if not isinstance(res, dict):
+        return
+    for key in ("gap_fixes", "glazing_fixes", "door_fixes", "stair_fixes", "seats", "incomplete_parts"):
+        acc[key].extend(res.get(key) or [])
+    for issue in res.get("support_issues") or []:
+        sig = (issue.get("kind"), tuple(issue.get("pos") or ()))
+        if sig not in acc["issue_sigs"]:
+            acc["issue_sigs"].add(sig)
+            acc["support_issues"].append(issue)
+
+
+def _format_tile_reports(acc: dict) -> list[str]:
+    lines: list[str] = []
+    if acc["door_fixes"]:
+        lines.append(format_door_fixes({"door_fixes": acc["door_fixes"]}))
+    if acc["gap_fixes"]:
+        lines.append(format_gap_fixes({"gap_fixes": acc["gap_fixes"], "gap_fix_count": len(acc["gap_fixes"])}))
+    if acc["glazing_fixes"]:
+        lines.append(format_glazing_fixes({"glazing_fixes": acc["glazing_fixes"], "glazing_fix_count": len(acc["glazing_fixes"])}))
+    lines += format_checks({
+        "incomplete_parts": acc["incomplete_parts"],
+        "stair_fixes": acc["stair_fixes"],
+        "stair_fix_count": len(acc["stair_fixes"]),
+        "seats": acc["seats"],
+        "seat_row_count": len(acc["seats"]),
+    })
+    if acc["support_issues"]:
+        lines.append(format_issues(acc["support_issues"]))
+    return lines
+
+
 def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: int, extra_args: dict | None = None):
     """Place a blueprint in tiles; returns (summary text, done bool)."""
     tiles = tile_blueprint(bp, max_cells)
@@ -951,6 +1020,10 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
     total_cells = 0
     commands = succeeded = failed = 0
     errors = []
+    acc = {
+        "gap_fixes": [], "glazing_fixes": [], "door_fixes": [], "stair_fixes": [],
+        "seats": [], "incomplete_parts": [], "support_issues": [], "issue_sigs": set(),
+    }
     extra = {k: v for k, v in (extra_args or {}).items() if k not in ("origin", "rotation")}
     for n, (dy, dz, layers) in enumerate(tiles):
         rdx, rdy, rdz = _rotate_offset(0, dy, dz, rotation)
@@ -967,12 +1040,15 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
             st = wait_job(min(remaining, 30))
             if st.get("current") is not None:
                 res = st["current"]
+            elif st.get("last_finished") is not None:
+                res = st["last_finished"]
         if isinstance(res, dict):
             total_cells += int(res.get("blocks_to_change") or 0)
             commands += int(res.get("commands") or 0)
             succeeded += int(res.get("succeeded") or 0)
             failed += int(res.get("failed") or 0)
             errors += (res.get("errors") or [])[:5]
+            _merge_tile_report(acc, res)
             if res.get("state") == "running":
                 state = {
                     "blueprint": bp,
@@ -1004,6 +1080,13 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
                 f"partial: {n + 1}/{len(tiles)} tiles sent (~{total_cells} blocks, "
                 f"{commands} commands). Time budget reached; call build(resume=true) to continue."
             ), False
+
+    if len(tiles) > 1:
+        b_from, b_to = _blueprint_world_bounds(bp, origin, rotation)
+        post = real_support(b_from, b_to)
+        if post:
+            _merge_tile_report(acc, {"support_issues": post})
+
     lines = [
         f"built {len(tiles)} tile(s), ~{total_cells} blocks planned, {commands} commands, "
         f"succeeded={succeeded} failed={failed}"
@@ -1015,6 +1098,7 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
     if errors:
         lines.append("errors:")
         lines += [f"  - {e}" for e in errors[:8]]
+    lines += _format_tile_reports(acc)
     return "\n".join(lines), True
 
 
@@ -1249,7 +1333,7 @@ def require_new_mod(feature: str) -> None:
         )
 
 
-NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect", "gap_fix", "stair_fix")
+NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect", "gap_fix", "stair_fix", "glazing_fix")
 
 
 def _build_common_args(args):
@@ -1409,6 +1493,26 @@ def t_detail(args):
     return run_build_tool("build_detail", payload, args)
 
 
+def t_window(args):
+    tools = http_rpc("tools/list", {}, timeout=15)
+    names = {t.get("name") for t in (tools or {}).get("tools") or []}
+    if "build_window" not in names:
+        raise ToolInput(
+            "window needs MCP Builder mod 0.5.3 or newer, and the running game has an older one. "
+            "Nothing was sent. Close the game, replace the jar in the mods folder and start it again."
+        )
+    for key in ("from", "to", "facing"):
+        if not args.get(key):
+            raise ToolInput(f"'{key}' is required.")
+    payload = {
+        k: args[k]
+        for k in ("from", "to", "facing", "style", "depth_mode", "glass", "frame_block", "sill_block", "shutters_block")
+        if args.get(k) is not None
+    }
+    payload.update(_build_common_args(args))
+    return run_build_tool("build_window", payload, args)
+
+
 def t_support(args):
     require_new_mod("support")
     settle()
@@ -1496,6 +1600,10 @@ def t_build(args):
         ox, oy, oz = origin
         deadline = time.time() + wait_seconds
         done = 0
+        acc = {
+            "gap_fixes": [], "glazing_fixes": [], "door_fixes": [], "stair_fixes": [],
+            "seats": [], "incomplete_parts": [], "support_issues": [], "issue_sigs": set(),
+        }
         for dy, dz, layers in tiles:
             rdx, rdy, rdz = _rotate_offset(0, dy, dz, rotation)
             tile_payload = {
@@ -1513,13 +1621,21 @@ def t_build(args):
                     state["tile"] = int(state.get("tile", 0)) + done
                     (STATE_DIR / "last_build.json").write_text(jdump(state), encoding="utf-8")
                     return f"still running after {done} tile(s); call job then build(resume=true)."
+                if st.get("last_finished") is not None:
+                    res = st["last_finished"]
+            _merge_tile_report(acc, res)
             if time.time() >= deadline:
                 state["tile"] = int(state.get("tile", 0)) + done
                 (STATE_DIR / "last_build.json").write_text(jdump(state), encoding="utf-8")
                 return f"sent {done} more tile(s); call build(resume=true) to continue."
         (STATE_DIR / "last_build.json").unlink(missing_ok=True)
         mark_mutation()
-        return f"resumed build finished: {done} tile(s) sent."
+        b_from, b_to = _blueprint_world_bounds(bp, origin, rotation)
+        post = real_support(b_from, b_to)
+        if post:
+            _merge_tile_report(acc, {"support_issues": post})
+        out_lines = [f"resumed build finished: {done} tile(s) sent."] + _format_tile_reports(acc)
+        return "\n".join(out_lines)
 
     bp = blueprint_from_args(args)
     origin = pos_arg(args, "origin", bp.get("origin"))
@@ -1722,6 +1838,26 @@ def real_light(a, b) -> str | None:
     return format_light(mod_tool("check_light", {"from": a, "to": b}, timeout=90))
 
 
+def real_support(a, b) -> list | None:
+    """The game's own support/glazing check for a region, or None when the running mod cannot tell."""
+    tools = http_rpc("tools/list", {}, timeout=15)
+    if "check_support" not in {t.get("name") for t in (tools or {}).get("tools") or []}:
+        return None
+    limit = int(load_mod_config().get("maxScanVolume") or 32768)
+    issues = []
+    seen = set()
+    for n, (low, high) in enumerate(scan_slices(a, b, limit)):
+        if n >= 8:
+            break
+        res = mod_tool("check_support", {"from": low, "to": high}, timeout=90)
+        for issue in (res or {}).get("support_issues") or []:
+            sig = (issue.get("kind"), tuple(issue.get("pos") or ()))
+            if sig not in seen:
+                seen.add(sig)
+                issues.append(issue)
+    return issues
+
+
 def t_check(args):
     settle()
     a = pos_arg(args, "from")
@@ -1740,15 +1876,18 @@ def t_check(args):
         if state is not None:
             grid[(x - origin[0], y - origin[1], z - origin[2])] = state
     measured = real_light(a, b)
+    support_issues = real_support(a, b)
     problems = design.lint(grid, origin=tuple(origin), max_items=int_arg(args, "max_warnings", 30, 1, 100),
                            lighting=measured is None)
     lines = [f"check region origin={origin} size={scan['size']} (world coords)"]
     if problems:
         lines.append(f"warnings ({len(problems)}):")
         lines += [f"  - {p}" for p in problems]
-    else:
-        lines.append("no problems found (stairs, slabs, fences, gates, doors, beds, supports"
+    elif not support_issues:
+        lines.append("no problems found (stairs, slabs, fences, gates, doors, beds, windows, supports"
                      + (", lighting estimated)" if measured is None else ")"))
+    if support_issues:
+        lines.append(format_issues(support_issues))
     if measured:
         lines.append(measured)
 
@@ -2240,8 +2379,28 @@ TOOLS += [
         "handler": t_detail,
     },
     {
+        "name": "window",
+        "description": "Build a window (flat, arched, pointed_arch, round, or transom) without see-through slits. In recessed mode (default) the arch trim sits in the wall and a full sealed glass layer sits 1 block inward; in protruding mode full glazing stays in the wall plane and the arch trim sits 1 block outward.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "facing": {"type": "string", "enum": ["north", "south", "east", "west"], "description": "Direction the outside of the wall faces."},
+            "style": {"type": "string", "enum": ["flat", "arched", "pointed_arch", "round", "transom"], "default": "arched"},
+            "depth_mode": {"type": "string", "enum": ["recessed", "protruding"], "default": "recessed"},
+            "glass": {"type": "string", "default": "minecraft:glass_pane", "description": "Glass pane or full glass block id."},
+            "frame_block": {"type": "string", "default": "minecraft:stone_brick_stairs", "description": "Stair (or matching full block) for arch trim."},
+            "sill_block": {"type": "string", "description": "Optional sill block (stair, slab, or trapdoor) placed 1 block below and outward."},
+            "shutters_block": {"type": "string", "description": "Optional trapdoor id for shutters flanking the opening."},
+            "origin": XYZ, "rotation": ROT,
+            "replace_filter": {"type": "array", "items": {"type": "string"}},
+            "auto_connect": {"type": "boolean", "default": True},
+            "auto_waterlog": {"type": "boolean", "default": True},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+        }, ["from", "to", "facing"]),
+        "handler": t_window,
+    },
+    {
         "name": "support",
-        "description": "Check a built box with the game's own rules and block shapes: blocks that cannot stay, fences/walls/torches hovering over bottom slabs, loose floating groups.",
+        "description": "Check a built box with the game's own rules and block shapes: blocks that cannot stay (breaks), see-through window/arch/wall holes, mixed glass/pane windows, swapped double doors, backwards stairs, fences/walls/torches hovering over bottom slabs, and loose floating groups.",
         "inputSchema": _schema({"from": XYZ, "to": XYZ}, ["from", "to"]),
         "handler": t_support,
     },
@@ -2257,10 +2416,12 @@ BUILD_CHECK_PROPS = {
                                  "with its back to a post table). off keeps them; auto_connect=false also turns it off."},
     "gap_fix": {"type": "string", "enum": ["planned", "all", "off"], "default": "planned",
                 "description": "Close half block slits by making slabs double: planned = this build, all = also slabs already in the world, off = slits are intended."},
+    "glazing_fix": {"type": "string", "enum": ["auto", "off"], "default": "auto",
+                    "description": "Seal arched-window holes by placing a backing glass layer when the interior side is clear and free: auto (default) or off."},
     "max_listed": {"type": "integer", "default": 300, "description": "dry_run: how many planned blocks to list."},
 }
 for _tool in TOOLS:
-    if _tool["name"] in ("fill", "place", "stairs", "roof", "fence", "build", "detail"):
+    if _tool["name"] in ("fill", "place", "stairs", "roof", "fence", "build", "detail", "window"):
         _tool["inputSchema"]["properties"].update(BUILD_CHECK_PROPS)
     if _tool["name"] == "stairs":
         _tool["inputSchema"]["properties"]["protect"] = {

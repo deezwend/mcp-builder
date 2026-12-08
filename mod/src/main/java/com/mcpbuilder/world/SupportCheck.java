@@ -112,15 +112,35 @@ public final class SupportCheck {
          .forEach(e -> out.add(issue("stair", e.getKey(), reader.getBlockState(e.getKey()), e.getValue())));
 
       for (GlazingCheck.Hole hole : GlazingCheck.find(reader, solid, limit)) {
+         if (hole.kind() == GlazingCheck.Kind.MIXED_GLASS) {
+            out.add(issue("glazing", hole.glass(), reader.getBlockState(hole.glass()),
+               "a glass_pane and a full glass block are mixed in the same window plane at " + hole.glass().toShortString()
+                  + ", causing a jagged depth step. Use one glass type consistently across the opening."));
+            continue;
+         }
+
          String size = "about " + Math.round(hole.area() * 100) / 100.0 + " block of holes in " + hole.cells().size() + " cell(s)";
-         BlockPos first = hole.cells().stream().min(java.util.Comparator.<BlockPos>comparingInt(p -> p.getY())
-            .thenComparingInt(p -> p.getX()).thenComparingInt(p -> p.getZ())).orElse(hole.glass());
-         out.add(issue("see-through", hole.glass(), reader.getBlockState(hole.glass()), hole.behind()
-            ? "the glass set behind this opening does not cover all of it (" + size + ", from " + first.toShortString()
-               + "). Carry the glass layer up and sideways until it fills the whole arch seen from the front."
-            : "an enclosed opening beside this glass is not covered (" + size + "). A pane between upside down stairs does "
-               + "not connect and stays a thin post. Keep the arch and put a layer of glass one block behind it that covers "
-               + "the whole opening, or fill the opening with full blocks and glass without steps."));
+         java.util.Comparator<BlockPos> order = java.util.Comparator.<BlockPos>comparingInt(BlockPos::getY)
+            .thenComparingInt(BlockPos::getX).thenComparingInt(BlockPos::getZ);
+         BlockPos first = hole.cells().stream().min(order).orElse(hole.glass());
+         BlockPos last = hole.cells().stream().max(order).orElse(first);
+         String span = first.equals(last) ? first.toShortString() : first.toShortString() + ".." + last.toShortString();
+
+         String msg = switch (hole.kind()) {
+            case GLAZING_BEHIND -> "the glass set behind this opening does not cover all of it (" + size + ", at " + span
+               + "). Carry the glass layer at " + (hole.backingPlane() != null ? hole.backingPlane().toShortString() : "the backing plane")
+               + " up and sideways until it covers those cells.";
+            case GLAZING_SAME_LAYER -> isDoorSidelightPane(reader, hole)
+               ? "glass_pane does not connect to doors (" + size + ", at " + span
+                  + "). Use full glass blocks beside doors or separate them with a full block pillar."
+               : "an enclosed opening beside this glass is not covered (" + size + ", at " + span
+                  + "). Neither a glass_pane nor a full glass block in the same layer seals an adjacent stair/slab cutout. "
+                  + "Use build_window (window), place a full glass layer 1 block behind the opening, or move the arch stairs 1 block outward as exterior trim.";
+            case WALL_SLIT -> "a stair or slab embedded in a 1-block-thick wall leaves an enclosed through-hole (" + size
+               + ", at " + span + "). Add a solid or glass backing layer 1 block behind it, move the decorative stairs 1 block outward as exterior trim, or replace with full blocks.";
+            case MIXED_GLASS -> "";
+         };
+         out.add(issue("see-through", hole.glass(), reader.getBlockState(hole.glass()), msg));
       }
       out.addAll(floating(world, reader, solid, limit));
       return out;
@@ -136,6 +156,24 @@ public final class SupportCheck {
       return finding.kind() == GapRules.Kind.HOVER
          ? issue("gap", finding.upper(), upper, "hovers: " + size + " above " + name(lower) + "." + remedy)
          : issue("gap", finding.lower(), lower, "ends short: " + size + " up to " + name(upper) + " above." + remedy);
+   }
+
+   private static boolean isDoorSidelightPane(AutoConnector.VirtualLevelReader reader, GlazingCheck.Hole hole) {
+      if (!GlazingCheck.isGlassPane(reader.getBlockState(hole.glass()))) {
+         return false;
+      }
+      Direction posU = hole.across() == Direction.Axis.X ? Direction.EAST : Direction.SOUTH;
+      for (BlockPos cell : hole.cells()) {
+         BlockState cs = reader.getBlockState(cell);
+         if (!GlazingCheck.isGlassPane(cs) && !GlazingCheck.isFullGlass(cs)) {
+            return false;
+         }
+         if (reader.getBlockState(cell.relative(posU)).getBlock() instanceof DoorBlock
+            || reader.getBlockState(cell.relative(posU.getOpposite())).getBlock() instanceof DoorBlock) {
+            return true;
+         }
+      }
+      return false;
    }
 
    private static boolean survives(BlockState state, AutoConnector.VirtualLevelReader reader, BlockPos pos) {

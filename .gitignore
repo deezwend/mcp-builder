@@ -23,3 +23,6 @@ examples/out/
 /.mcp.json
 .agents/**/__pycache__/
 !mcshape/*.json
+# second brain (Beyin): local memory instructions with vault path
+/CLAUDE.md
+/GEMINI.md

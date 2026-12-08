@@ -19,6 +19,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.TransparentBlock;
 import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BedPart;
@@ -108,6 +109,13 @@ public final class CommandPlanner {
          AutoConnector.resolve(world, filtered, true);
       }
 
+      List<GlazingRules.Fix> glazing = opt.autoConnect && opt.glazingFix != GlazingRules.Mode.OFF
+         ? GlazingRules.apply(world, filtered, opt.glazingFix, opt.replaceFilter)
+         : List.of();
+      if (!glazing.isEmpty() && opt.autoConnect) {
+         AutoConnector.resolve(world, filtered, true);
+      }
+
       Map<BlockPos, BlockState> previous = new LinkedHashMap<>();
       Map<BlockPos, CommandPlanner.Target> toPlace = new LinkedHashMap<>();
 
@@ -136,7 +144,7 @@ public final class CommandPlanner {
       List<String> seats = StairRules.seats(AutoConnector.reader(world, finished), filtered.keySet());
       return new CommandPlanner.Plan(
          commands, previous, changed, unchanged, skippedFilter, skippedUnloaded, addedParts, toPlace, neighbourUpdates, gaps.fixes(), doors,
-         incomplete, stairs, seats
+         incomplete, stairs, seats, glazing
       );
    }
 
@@ -260,7 +268,7 @@ public final class CommandPlanner {
       } else if (strict && state.getBlock() instanceof FallingBlock) {
          return 4;
       } else {
-         return state.isSolid() ? 1 : 2;
+         return state.isSolid() || state.getBlock() instanceof TransparentBlock ? 1 : 2;
       }
    }
 
@@ -391,6 +399,8 @@ public final class CommandPlanner {
       public boolean strict;
       /** Close the slits half blocks leave under and over things; see GapRules. */
       public GapRules.Mode gapFix = GapRules.Mode.PLANNED;
+      /** Seal arched-window holes by placing a backing glass layer when unambiguous; see GlazingRules. */
+      public GlazingRules.Mode glazingFix = GlazingRules.Mode.AUTO;
       /** Positions an earlier build of this session placed; their slabs may still be adjusted. */
       public Predicate<BlockPos> ownedByUs = pos -> false;
       public Predicate<BlockState> replaceFilter;
@@ -400,7 +410,8 @@ public final class CommandPlanner {
    public record Plan(
       List<String> commands, Map<BlockPos, BlockState> previous, int blocks, int unchanged, int skippedByFilter, int skippedUnloaded, int addedParts,
       Map<BlockPos, CommandPlanner.Target> toPlace, Set<BlockPos> neighbourUpdates, List<GapRules.Fix> gapFixes,
-      List<DoorRules.Fix> doorFixes, List<String> incompleteParts, List<StairRules.Fix> stairFixes, List<String> seats
+      List<DoorRules.Fix> doorFixes, List<String> incompleteParts, List<StairRules.Fix> stairFixes, List<String> seats,
+      List<GlazingRules.Fix> glazingFixes
    ) {
       public JsonObject toJson() {
          JsonObject o = new JsonObject();
@@ -417,6 +428,18 @@ public final class CommandPlanner {
             });
             o.addProperty("gap_fix_count", this.gapFixes.size());
             o.add("gap_fixes", list);
+         }
+
+         if (!this.glazingFixes.isEmpty()) {
+            JsonArray list = new JsonArray();
+            this.glazingFixes.stream().limit(25).forEach(fix -> {
+               BlockPos p = fix.anchor();
+               list.add("[" + p.getX() + ", " + p.getY() + ", " + p.getZ() + "] " + fix.why()
+                  + " (" + fix.addedBacking() + " backing " + fix.glassUsed().typeHolder().getRegisteredName()
+                  + (fix.clearedFront() > 0 ? ", " + fix.clearedFront() + " front cleared" : "") + ")");
+            });
+            o.addProperty("glazing_fix_count", this.glazingFixes.size());
+            o.add("glazing_fixes", list);
          }
 
          if (!this.doorFixes.isEmpty()) {

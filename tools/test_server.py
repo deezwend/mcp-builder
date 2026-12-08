@@ -334,7 +334,87 @@ check("the new report fields are shown", any("INCOMPLETE" in line for line in re
       and any("stair_fix=off" in line for line in report) and any("BACK REST" in line for line in report), report)
 
 names = {t["name"] for t in server.TOOLS}
-check("walk and protect are offered", {"walk", "protect"} <= names, names)
+check("walk, protect and window are offered", {"walk", "protect", "window"} <= names, names)
+
+# format_issues loud banner for critical window/wall/support issues
+banner = server.format_issues([{"kind": "see-through", "pos": [1, 2, 3], "block": "minecraft:glass", "message": "hole"}])
+check("format_issues marks see-through as BUILD NOT FINISHED", "BUILD NOT FINISHED" in banner, banner)
+
+# offline design.lint() window/wall-hole rules
+arch_wall = {(x, y, 0): "minecraft:bricks" for x in range(5) for y in range(4)}
+arch_wall[(1, 1, 0)] = "minecraft:glass_pane"
+arch_wall[(2, 1, 0)] = "minecraft:glass_pane"
+arch_wall[(3, 1, 0)] = "minecraft:glass_pane"
+arch_wall[(1, 2, 0)] = "minecraft:sandstone_stairs[facing=west,half=top]"
+arch_wall[(2, 2, 0)] = "minecraft:glass"
+arch_wall[(3, 2, 0)] = "minecraft:sandstone_stairs[facing=east,half=top]"
+arch_notes = server.design.lint(arch_wall, assume_air=True, lighting=False)
+check("offline lint catches mixed glass_pane + full glass",
+      any("mixes" in n for n in arch_notes), arch_notes)
+check("offline lint catches arch cutout beside glass in 1-block wall",
+      any("window/arch cutout" in n for n in arch_notes), arch_notes)
+
+rosette = {(x, y, 0): "minecraft:bricks" for x in range(5) for y in range(5)}
+rosette[(1, 2, 0)] = "minecraft:sandstone_slab[type=bottom]"
+rosette[(2, 2, 0)] = "minecraft:ochre_froglight"
+rosette[(3, 2, 0)] = "minecraft:sandstone_slab[type=bottom]"
+rosette_notes = server.design.lint(rosette, assume_air=True, lighting=False)
+check("offline lint catches embedded slab/stair slit in 1-block wall",
+      any("through-wall hole" in n for n in rosette_notes), rosette_notes)
+
+# backed rosette should be clean
+rosette_backed = dict(rosette)
+for x in range(1, 4):
+    rosette_backed[(x, 2, 1)] = "minecraft:bricks"
+check("offline lint is silent when backing layer is present",
+      not any("through-wall hole" in n for n in server.design.lint(rosette_backed, assume_air=True, lighting=False)))
+
+door_pane = {(x, y, 0): "minecraft:bricks" for x in range(4) for y in range(3)}
+door_pane[(1, 0, 0)] = "minecraft:glass_pane"
+door_pane[(1, 1, 0)] = "minecraft:glass_pane"
+door_pane[(2, 0, 0)] = "minecraft:dark_oak_door[facing=north,half=lower]"
+check("offline lint catches glass_pane beside a door",
+      any("beside a door" in n for n in server.design.lint(door_pane, assume_air=True, lighting=False)),
+      server.design.lint(door_pane, assume_air=True, lighting=False))
+
+# build_tiles preserves support_issues & runs post-build check_support
+orig_mod_tool = server.mod_tool
+def fake_tile_tool(name, args=None, timeout=0):
+    sent.append((name, args))
+    if name == "check_support":
+        return {"support_issues": [{"kind": "see-through", "pos": [2, 3, 0], "block": "minecraft:glass", "message": "post-build hole"}]}
+    if name == "scan_region":
+        return {"origin": [0, 0, 0], "size": [1, 1, 1], "palette": [{"index": 0, "state": "minecraft:stone"}], "layers": [["0"]]}
+    if name == "check_light":
+        return {"roofed_floor_cells": 0, "dark_roofed_count": 0, "dark_open_count": 0, "visible_lamps": 0, "floor_cells": 0}
+    return {"state": "done", "job_id": 1, "commands_sent": 1, "commands_total": 1, "succeeded": 1, "failed": 0,
+            "glazing_fixes": ["[1, 2, 0] sealed"], "glazing_fix_count": 1}
+
+server.mod_tool = fake_tile_tool
+mod_tools[:] = ["place_blueprint", "check_support", "check_light", "scan_region", "build_window"]
+sent.clear()
+tile_bp = {"palette": {"#": "minecraft:stone"}, "layers": [["#"], ["#"]], "origin": [0, 0, 0]}
+tile_text, tile_done = server.build_tiles(tile_bp, [0, 0, 0], "none", 1, 30)
+check("build_tiles surfaces glazing_fixes and post-build support_issues",
+      tile_done and "arched windows sealed" in tile_text and "BUILD NOT FINISHED" in tile_text, tile_text)
+
+sent.clear()
+chk_text = server.t_check({"from": [0, 0, 0], "to": [0, 0, 0]})
+check("t_check invokes check_support and reports BUILD NOT FINISHED",
+      any(n == "check_support" for n, _ in sent) and "BUILD NOT FINISHED" in chk_text, chk_text)
+
+sent.clear()
+server.t_window({"from": [1, 1, 0], "to": [3, 3, 0], "facing": "north", "style": "arched"})
+check("t_window forwards to build_window", sent and sent[0][0] == "build_window", sent)
+
+mod_tools.remove("build_window")
+sent.clear()
+try:
+    server.t_window({"from": [1, 1, 0], "to": [3, 3, 0], "facing": "north"})
+    check("old mod: window is refused", False, "no error")
+except server.ToolInput:
+    check("old mod: window is refused without sending", not sent, sent)
+server.mod_tool = orig_mod_tool
 
 print(f"{failures} failure(s)")
 sys.exit(1 if failures else 0)

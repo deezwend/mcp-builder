@@ -15,9 +15,11 @@ import com.mcpbuilder.walk.ProtectedAreas;
 import com.mcpbuilder.world.AutoConnector;
 import com.mcpbuilder.world.Details;
 import com.mcpbuilder.world.GapRules;
+import com.mcpbuilder.world.GlazingRules;
 import com.mcpbuilder.world.LightSurvey;
 import com.mcpbuilder.world.SupportCheck;
 import com.mcpbuilder.world.WalkWorld;
+import com.mcpbuilder.world.Windows;
 import com.mcpbuilder.world.WorldView;
 import com.mcpbuilder.world.CommandPlanner;
 import com.mcpbuilder.world.Describe;
@@ -91,7 +93,7 @@ public final class BuilderTools {
       3. describe_block_type / search_blocks / list_block_tags: find valid block ids, their state
          properties and what facing/half/axis mean for that block ("orientation"), and their tags.
       4. Build with place_blueprint (best for detailed structures), build_stairs, build_roof, build_fence,
-         fill, draw_shape and place_blocks.
+         build_window, build_detail, fill, draw_shape and place_blocks.
          Builds are sent as commands at a limited rate; a big build can take a while. If a build tool
          returns state "running", call build_status (with wait_seconds) until it is "done".
       5. scan_region or take_screenshot to verify the result; undo if something went wrong.
@@ -108,9 +110,13 @@ public final class BuilderTools {
       "seats" with where each sitter looks: compare it with what you meant and flip the wrong ones. Stairs that can
       only be backwards are turned and listed in stair_fixes (stair_fix="off" keeps them); doubtful ones appear
       as "stair" in support_issues.
-      Arched windows: panes do not connect to the side of an upside down stair, so glass in the arch's own layer
-      leaves holes. Keep the arch and put the glass in the layer behind, as high and wide as the whole arch.
-      Read support_issues after every build and fix what is not intended before calling it finished.
+      Arched windows and wall trim: neither glass panes nor full glass blocks seal an adjacent stair/slab
+      cutout in the same 1-block wall layer, and mixing glass_pane with full glass leaves a jagged step.
+      Use build_window, place a full glass layer 1 block behind the opening (covering the entire arch), or
+      move decorative arch/rosette stairs 1 block outward as exterior trim. When the interior side is clear,
+      glazing_fix="auto" seals arched openings automatically (glazing_fixes).
+      Any 'breaks', 'see-through' or 'glazing' item in support_issues means the build is NOT finished — fix
+      it before moving on.
       The tools handle automatically: the upper half of doors/tall plants and the head of beds
       (place only the lower half / foot) and waterlogging when placing into water source blocks.
       Only chunks the player has loaded (render distance) can be read or built in.
@@ -192,6 +198,10 @@ public final class BuilderTools {
       );
       JsonObject stairArg = Schema.enumOf(
          "Stairs that can only be backwards (a flight or a deep step facing downhill, a chair with its back to a post table): auto (default; turned and listed in stair_fixes) or off. auto_connect=false also turns this off.",
+         "auto", "off"
+      );
+      JsonObject glazingArg = Schema.enumOf(
+         "Seal arched-window holes by placing a backing glass layer when the interior side is unambiguous and free: auto (default; listed in glazing_fixes) or off. auto_connect=false also turns this off.",
          "auto", "off"
       );
       JsonObject strictArg = Schema.bool("Send connected shapes with the strict command mode when the server has it (default true).");
@@ -286,6 +296,7 @@ public final class BuilderTools {
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
+               .prop("glazing_fix", glazingArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::placeBlocks)
@@ -311,6 +322,7 @@ public final class BuilderTools {
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
+               .prop("glazing_fix", glazingArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::fill)
@@ -339,6 +351,7 @@ public final class BuilderTools {
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
+               .prop("glazing_fix", glazingArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::drawShape)
@@ -366,6 +379,7 @@ public final class BuilderTools {
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
+               .prop("glazing_fix", glazingArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::placeBlueprint)
@@ -399,6 +413,7 @@ public final class BuilderTools {
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
+               .prop("glazing_fix", glazingArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildStairs(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
@@ -431,6 +446,7 @@ public final class BuilderTools {
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
+               .prop("glazing_fix", glazingArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildRoof(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
@@ -465,6 +481,7 @@ public final class BuilderTools {
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
+               .prop("glazing_fix", glazingArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, (a, lvl, extra) -> StructurePrimitives.buildFence(a, lvl, this.frame(a), new BuilderTools.StateCache(lvl), extra))
@@ -530,9 +547,41 @@ public final class BuilderTools {
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
+               .prop("glazing_fix", glazingArg, false)
                .prop("max_listed", listArg, false)
                .build(),
             args -> this.build(args, this::detail)
+         )
+      );
+      tools.add(
+         new Tool(
+            "build_window",
+            "Build a window (flat, arched, pointed_arch, round, or transom) without see-through gaps. In recessed mode (default) the arch trim sits in the wall and a full sealed glass layer sits 1 block inward; in protruding mode full glazing stays in the wall plane and the arch trim sits 1 block outward.",
+            Schema.object()
+               .prop("from", Schema.xyz("One corner of the window opening in the wall."), true)
+               .prop("to", Schema.xyz("Opposite corner of the window opening."), true)
+               .prop("facing", Schema.enumOf("Direction the outside of the wall faces.", "north", "south", "east", "west"), true)
+               .prop("style", Schema.enumOf("Window style (default arched).", Windows.STYLES.toArray(String[]::new)), false)
+               .prop("depth_mode", Schema.enumOf("Where the arch trim and glazing sit (default recessed).", Windows.DEPTH_MODES.toArray(String[]::new)), false)
+               .prop("glass", Schema.string("Glass pane or full glass block id (default minecraft:glass_pane)."), false)
+               .prop("frame_block", Schema.string("Stair (or matching full block) for the arch trim (default minecraft:stone_brick_stairs)."), false)
+               .prop("sill_block", Schema.string("Optional sill block (stair, slab, or trapdoor) placed 1 block below and outward."), false)
+               .prop("shutters_block", Schema.string("Optional trapdoor id for shutters flanking the opening."), false)
+               .prop("origin", originArg, false)
+               .prop("rotation", rotationArg, false)
+               .prop("replace_filter", filterArg, false)
+               .prop("auto_connect", connectArg, false)
+               .prop("auto_waterlog", waterlogArg, false)
+               .prop("dry_run", dryRunArg, false)
+               .prop("walk", walkArg, false)
+               .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("strict", strictArg, false)
+               .prop("gap_fix", gapArg, false)
+               .prop("stair_fix", stairArg, false)
+               .prop("glazing_fix", glazingArg, false)
+               .prop("max_listed", listArg, false)
+               .build(),
+            args -> this.build(args, this::window)
          )
       );
       tools.add(
@@ -1013,6 +1062,7 @@ public final class BuilderTools {
          }
 
          opt.stairFix = stairFix.equals("auto");
+         opt.glazingFix = GlazingRules.Mode.parse(args.string("glazing_fix", "auto"));
          opt.ownedByUs = pos -> this.undo.placed(level.dimension(), pos);
          WorldView world = WorldView.of(level);
          CommandPlanner.Plan plan = CommandPlanner.plan(world, targets, opt);
@@ -1093,7 +1143,9 @@ public final class BuilderTools {
 
       Map<BlockPos, BlockState> overlay = new HashMap<>();
       plan.toPlace().forEach((pos, target) -> overlay.put(pos, target.state()));
-      List<SupportCheck.Issue> issues = SupportCheck.check(world, overlay, targets.keySet(), 12);
+      Set<BlockPos> checked = new java.util.LinkedHashSet<>(targets.keySet());
+      checked.addAll(plan.toPlace().keySet());
+      List<SupportCheck.Issue> issues = SupportCheck.check(world, overlay, checked, 12);
       if (!issues.isEmpty()) {
          info.add("support_issues", issuesJson(issues));
       }
@@ -1184,6 +1236,71 @@ public final class BuilderTools {
 
       extra.label = "build_detail " + args.string("kind");
       return targets;
+   }
+
+   private Map<BlockPos, CommandPlanner.Target> window(Args args, ClientLevel level, BuilderTools.PlanOptions extra) {
+      BuilderTools.Frame frame = this.frame(args);
+      Direction outward = Direction.byName(args.string("facing"));
+      if (outward == null || !outward.getAxis().isHorizontal()) {
+         throw new ToolException("'facing' must be north, south, east or west");
+      }
+      outward = frame.rotation().rotate(outward);
+
+      BuilderTools.StateCache states = new BuilderTools.StateCache(level);
+      String style = args.string("style", "arched").toLowerCase();
+      String depthMode = args.string("depth_mode", "recessed").toLowerCase();
+      BlockState glass = states.get(args.string("glass", "minecraft:glass_pane")).state();
+
+      String frameStr = args.string("frame_block", "minecraft:stone_brick_stairs");
+      BlockState frameReq = states.get(frameStr).state();
+      BlockState frameStair = frameReq;
+      BlockState frameFull = frameReq;
+      if (frameReq.getBlock() instanceof net.minecraft.world.level.block.StairBlock) {
+         frameFull = states.get(StructurePrimitives.inferSupportBlock(frameStr)).state();
+      } else {
+         String inferredStair = inferStairBlock(frameStr);
+         if (inferredStair != null) {
+            frameStair = states.get(inferredStair).state();
+         }
+      }
+
+      BlockState sill = args.has("sill_block") && !args.string("sill_block").isBlank()
+         ? states.get(args.string("sill_block")).state()
+         : null;
+      BlockState shutter = args.has("shutters_block") && !args.string("shutters_block").isBlank()
+         ? states.get(args.string("shutters_block")).state()
+         : null;
+
+      Map<BlockPos, CommandPlanner.Target> targets = Windows.plan(
+         style, depthMode, frame.toWorld(args.pos("from")), frame.toWorld(args.pos("to")), outward,
+         glass, frameStair, frameFull, sill, shutter
+      );
+      extra.label = "build_window " + style;
+      return targets;
+   }
+
+   private static String inferStairBlock(String fullStr) {
+      String trimmed = fullStr.trim();
+      int br = trimmed.indexOf('[');
+      if (br >= 0) {
+         trimmed = trimmed.substring(0, br);
+      }
+      int colon = trimmed.indexOf(':');
+      String ns = colon >= 0 ? trimmed.substring(0, colon) : "minecraft";
+      String name = colon >= 0 ? trimmed.substring(colon + 1) : trimmed;
+      String[] candidates = name.endsWith("s")
+         ? new String[]{name.substring(0, name.length() - 1) + "_stairs", name + "_stairs"}
+         : new String[]{name + "_stairs", name.replace("_block", "") + "_stairs"};
+      for (String c : candidates) {
+         Identifier id = Identifier.tryParse(ns + ":" + c);
+         if (id != null && BuiltInRegistries.BLOCK.containsKey(id)) {
+            Block b = BuiltInRegistries.BLOCK.getOptional(id).orElse(null);
+            if (b instanceof net.minecraft.world.level.block.StairBlock) {
+               return id.toString();
+            }
+         }
+      }
+      return null;
    }
 
    private static void addChanges(JsonObject info, CommandPlanner.Plan plan, int limit) {
