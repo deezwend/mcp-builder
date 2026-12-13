@@ -246,6 +246,8 @@ public final class BuilderTools {
                .prop("from", Schema.xyz("First corner (world coords)."), true)
                .prop("to", Schema.xyz("Opposite corner (world coords)."), true)
                .prop("include_tags", Schema.bool("Include block/fluid tags in the palette (default true)."), false)
+               .prop("surface_biomes", Schema.bool("Sample biome at the highest non-air cell in each scanned column."), false)
+               .prop("display_data", Schema.bool("Include client display NBT"), false)
                .prop("include_entities", Schema.bool("List entities in the box (default true)."), false)
                .build(),
             args -> onClient(() -> this.scanRegion(new Args(args)))
@@ -663,10 +665,31 @@ public final class BuilderTools {
          );
       }
 
+      Diagnostics.register(tools);
+      tools.add(new Tool("rotate_palette", "Rotate explicit state properties using Minecraft block code.",
+         Schema.object().prop("rotation", rotationArg, true).prop("palette", new JsonObject(), true).build(),
+         json -> onClient(() -> {
+            Args a = new Args(json);
+            Frame frame = new Frame(BlockPos.ZERO, rotation(a.string("rotation")));
+            StateCache cache = new StateCache(level());
+            JsonObject out = new JsonObject();
+            if (a.object("palette").size() > 4096) throw new ToolException("Palette too large");
+            a.object("palette").entrySet().forEach(e -> {
+               var target = frame.target(cache.get(e.getValue().getAsString()));
+               JsonObject props = Describe.properties(target.state());
+               java.util.StringJoiner join = new java.util.StringJoiner(",", "[", "]");
+               props.entrySet().forEach(prop -> {
+                  if (target.explicit() == null || target.explicit().contains(prop.getKey()))
+                     join.add(prop.getKey() + "=" + prop.getValue().getAsString());
+               });
+               out.addProperty(e.getKey(), target.state().typeHolder().getRegisteredName() + (join.length() > 2 ? join.toString() : ""));
+            });
+            return out;
+         })));
       return new McpHttpServer.Toolset(tools, INSTRUCTIONS);
    }
 
-   private static <T> T onClient(Supplier<T> task) throws Exception {
+   static <T> T onClient(Supplier<T> task) throws Exception {
       Minecraft mc = Minecraft.getInstance();
       if (mc.isSameThread()) {
          return task.get();
@@ -683,7 +706,7 @@ public final class BuilderTools {
       return Minecraft.getInstance();
    }
 
-   private static LocalPlayer self() {
+   static LocalPlayer self() {
       LocalPlayer player = mc().player;
       if (player != null && mc().level != null) {
          return player;
@@ -692,7 +715,7 @@ public final class BuilderTools {
       }
    }
 
-   private static ClientLevel level() {
+   static ClientLevel level() {
       self();
       return mc().level;
    }
@@ -806,7 +829,9 @@ public final class BuilderTools {
       o.add("fluid", fluid.isEmpty() ? null : Describe.fluid(fluid, true));
       JsonArray entities = new JsonArray();
 
-      for (Entity e : level.getEntities((Entity)null, new AABB(pos), ex -> true)) {
+      AABB cell = new AABB(pos);
+      for (Entity e : level.entitiesForRendering()) {
+         if (!cell.contains(e.position()) && !cell.intersects(e.getBoundingBox())) continue;
          entities.add(Describe.entity(e));
       }
 
@@ -848,7 +873,7 @@ public final class BuilderTools {
                }
 
                cursor.set(x, y, z);
-               if (!level.hasChunkAt(cursor)) {
+               if (!WorldView.loaded(level, cursor)) {
                   row.append('?');
                   anyUnloaded = true;
                } else {
@@ -872,19 +897,48 @@ public final class BuilderTools {
       JsonObject o = new JsonObject();
       o.add("origin", Describe.pos(min));
       o.add("size", Describe.pos(new BlockPos((int)sx, (int)sy, (int)sz)));
+      o.addProperty("dimension", level.dimension().identifier().toString());
+      o.addProperty("world_id", java.util.UUID.nameUUIDFromBytes(worldKey(level).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString());
       o.addProperty("layout", "layers[y - origin.y][z - origin.z] is a row of palette indices for x = origin.x .. origin.x + size.x - 1");
       if (anyUnloaded) {
          o.addProperty("warning", "'?' marks chunks outside the player's render distance.");
       }
 
       o.add("palette", paletteJson);
+      if (args.bool("surface_biomes", false)) {
+         JsonArray samples = new JsonArray();
+         for (int z = min.getZ(); z <= max.getZ(); z++) {
+            for (int x = min.getX(); x <= max.getX(); x++) {
+               for (int y = max.getY(); y >= min.getY(); y--) {
+                  cursor.set(x, y, z);
+                  if (!WorldView.loaded(level, cursor)) break;
+                  if (!level.getBlockState(cursor).isAir()) {
+                     JsonArray sample = new JsonArray();
+                     sample.add(x);
+                     sample.add(y);
+                     sample.add(z);
+                     sample.add(level.getBiome(cursor).getRegisteredName());
+                     samples.add(sample);
+                     break;
+                  }
+               }
+            }
+         }
+         o.add("surface_biomes", samples);
+      }
       o.add("layers", layers);
       if (args.bool("include_entities", true)) {
          JsonArray entities = new JsonArray();
          AABB box = new AABB(min.getX(), min.getY(), min.getZ(), max.getX() + 1, max.getY() + 1, max.getZ() + 1);
 
-         for (Entity e : level.getEntities((Entity)null, box, ex -> true)) {
-            entities.add(Describe.entity(e));
+         // Displays can have zero width and height exactly on the box boundary.
+         for (Entity e : level.entitiesForRendering()) {
+            if (!box.contains(e.position()) && !box.intersects(e.getBoundingBox())) continue;
+            JsonObject info = Describe.entity(e);
+            if (args.bool("display_data", false) && e instanceof net.minecraft.world.entity.Display) {
+               info.add("display", Diagnostics.display(e));
+            }
+            entities.add(info);
          }
 
          o.add("entities", entities);
@@ -957,7 +1011,7 @@ public final class BuilderTools {
    }
 
    static Integer groundY(ClientLevel level, int x, int z) {
-      if (!level.hasChunk(x >> 4, z >> 4)) {
+      if (!WorldView.loaded(level, new BlockPos(x, level.getMinY(), z))) {
          return null;
       }
 
@@ -1205,7 +1259,7 @@ public final class BuilderTools {
       int unloaded = 0;
 
       for (BlockPos pos : BlockPos.betweenClosed(a, b)) {
-         if (!level.hasChunkAt(pos)) {
+         if (!WorldView.loaded(level, pos)) {
             unloaded++;
          } else if (level.getFluidState(pos).isEmpty()) {
             positions.add(pos.immutable());
@@ -2042,8 +2096,8 @@ public final class BuilderTools {
       }
    }
 
-   private static void requireLoaded(ClientLevel level, BlockPos pos) {
-      if (!level.hasChunkAt(pos)) {
+   static void requireLoaded(ClientLevel level, BlockPos pos) {
+      if (!WorldView.loaded(level, pos)) {
          throw new ToolException("Position " + pos.toShortString() + " is outside the loaded area.");
       }
    }

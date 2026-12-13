@@ -17,7 +17,7 @@ What this server adds on top of the mod:
   * block knowledge cache, usable while the game is closed
   * friendly, actionable errors instead of stack traces
 
-Stdlib only: runs on any Python 3.9+ with no dependencies.
+Python 3.9+. Only the optional preview_scene PNG renderer needs Pillow.
 """
 
 from __future__ import annotations
@@ -36,9 +36,10 @@ from collections import Counter
 from pathlib import Path
 
 import design
+import diagnostics
 
 SERVER_NAME = "mcpbuilder-hermes"
-SERVER_VERSION = "1.5.1"
+SERVER_VERSION = "1.7.0"
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PORT = 25590
 
@@ -61,6 +62,15 @@ blocks (verify ids/states; describe explains what facing means for that block) -
 preview (draws compass maps + vertical cross-sections and lists mistakes, no game needed) ->
 build / stairs / roof / fence / fill / place -> check (lints + cross-sections) -> screenshot -> verify.
 
+Use check_chunks for coverage. Never accept INCOMPLETE as success. For verify, use the same
+origin (from) and rotation as build. Only specified cells and properties are compared.
+snapshot and diff compare blocks and tracked entities, not container contents. Use inspect_nbt for those.
+test_interaction is read-only by default. Only execute when the requested action permits actual interaction.
+Client-side measurements cannot certify server-side simulation.
+
+Use simulate_build for non-mutating plans. Reuse its scene_id with analyze_rooms, analyze_structure,
+check_interior, analyze_terrain, simulate_redstone or audit_build. Inspect room targets, chair backs,
+headroom, doorways and stair landings before delivery. Confirm warnings visually.
 Prefer the intent tools for tricky geometry:
 - stairs: builds complete staircases (facing, inverted-stair/solid support, railings, landing, headroom).
 - roof: builds gable, hip, pyramid, or shed roofs with overhangs, ridge slabs, gable walls, and eave trim.
@@ -468,7 +478,8 @@ def scan_cells(scan: dict):
                     yield ox + x, oy + y, oz + z, None
                 else:
                     entry = by_index.get(int(tok))
-                    yield ox + x, oy + y, oz + z, (entry or {}).get("state")
+                    state = (entry or {}).get("state")
+                    yield ox + x, oy + y, oz + z, None if state == "minecraft:void_air" else state
 
 
 def render_layers(scan: dict, max_chars: int = 20000) -> str:
@@ -1923,6 +1934,8 @@ def t_check(args):
     for x, y, z, state in scan_cells(scan):
         if state is not None:
             grid[(x - origin[0], y - origin[1], z - origin[2])] = state
+    if len(grid) != volume:
+        return f"INCOMPLETE: read {len(grid)}/{volume} cells. Load the entire region and retry."
     measured = real_light(a, b)
     support_issues = real_support(a, b)
     problems = design.lint(grid, origin=tuple(origin), max_items=int_arg(args, "max_warnings", 30, 1, 100),
@@ -1936,6 +1949,9 @@ def t_check(args):
                      + (", lighting estimated)" if measured is None else ")"))
     if support_issues:
         lines.append(format_issues(support_issues))
+    lines.insert(0, "FAIL: warnings" if problems or support_issues else
+                 "INCOMPLETE: missing native checks" if measured is None or support_issues is None else
+                 "PASS: structural checks (see separate lighting measurements)")
     if measured:
         lines.append(measured)
 
@@ -1972,17 +1988,42 @@ def t_verify(args):
         raise ToolInput("'blueprint_file' is required (use scan with save_blueprint first).")
     bp_origin = bp.get("origin")
     from_arg = pos_arg(args, "from", bp_origin)
-    size = bp.get("size") or list(blueprint_stats(bp)[1:])
-    if not from_arg:
-        raise ToolInput("The blueprint has no origin; pass from=[x,y,z], the world position of its first character.")
-    to_arg = pos_arg(args, "to", [from_arg[i] + int(size[i]) - 1 for i in range(3)])
+    layers = bp["layers"]
+    if not isinstance(layers, list) or not layers or not all(
+        isinstance(layer, list) and layer and all(isinstance(row, str) and row for row in layer)
+        for layer in layers
+    ):
+        raise ToolInput("Expected nonempty layers of string rows")
+    size = list(blueprint_stats(bp)[1:])
+    if bp.get("size", size) != size:
+        raise ToolInput("Stored blueprint size disagrees with layers")
+    rotation = args.get("rotation", "none")
+    if rotation not in ROT["enum"]:
+        raise ToolInput("Invalid rotation")
+    palette = bp["palette"]
+    if not isinstance(palette, dict):
+        raise ToolInput("Expected a palette object")
+    used = {ch for layer in layers for row in layer for ch in row if ch != " "}
+    for ch in used:
+        if not isinstance(palette.get(ch), str) or not palette[ch].strip():
+            raise ToolInput(f"Undefined palette character {ch!r}")
+    if rotation != "none":
+        palette = mod_tool("rotate_palette", {"rotation": rotation, "palette": {k: palette[k] for k in used}})
+    end = _rotate_offset(*(n - 1 for n in size), rotation)
+    to_arg = pos_arg(args, "to", [from_arg[i] + end[i] for i in range(3)])
+    if any(abs(to_arg[i] - from_arg[i]) > abs(end[i]) for i in range(3)):
+        raise ToolInput("Scan exceeds the rotated blueprint bounds")
     limit = int(load_mod_config().get("maxScanVolume") or 32768)
     actual = {}
+    worlds = set()
     for low, high in scan_slices(from_arg, to_arg, limit):
         scan = mod_tool("scan_region", {"from": low, "to": high, "include_tags": False, "include_entities": False},
                         timeout=90)
+        worlds.add((scan.get("world_id"), scan.get("dimension")))
         for x, y, z, state in scan_cells(scan):
             actual[(x, y, z)] = state
+    if len(worlds) != 1:
+        raise ToolInput("World changed during verification")
     origin = from_arg
     empty_is_air = bool_arg(args, "strict_empty", False)
     mismatches = []
@@ -1993,10 +2034,9 @@ def t_verify(args):
                 if ch == " " and not empty_is_air:
                     skipped += 1
                     continue
-                expected = "minecraft:air" if ch == " " else bp["palette"].get(ch)
-                if expected is None:
-                    continue
-                pos = (origin[0] + x, origin[1] + y, origin[2] + z)
+                expected = "minecraft:air" if ch == " " else palette[ch]
+                offset = _rotate_offset(x, y, z, rotation)
+                pos = tuple(origin[i] + offset[i] for i in range(3))
                 got = actual.get(pos)
                 if got is None:
                     unloaded += 1
@@ -2022,12 +2062,19 @@ def t_verify(args):
         lines.append(f"  {kind:<9} {list(pos)} expected={exp} actual={got}")
     if len(mismatches) > 25:
         lines.append(f"  ... {len(mismatches) - 25} more")
+    total = sum(len(row) for layer in layers for row in layer) - skipped
+    lines.append(f"coverage={total-unloaded}/{total} specified cells, rotation={rotation}")
+    if unloaded or not total:
+        lines.append("INCOMPLETE: unreadable cells or no requested cells. No fixes sent.")
+        return "\n".join(lines)
     if checked == 0:
-        lines.append("OK: region matches the blueprint.")
+        lines.append("PASS OK: region matches the blueprint (specified cells and properties only).")
+    else:
+        lines.append("FAIL: mismatched cells")
     if checked and bool_arg(args, "fix", False):
         cfg = load_mod_config()
         max_cells = int(cfg.get("maxBlocksPerCall") or 100000)
-        chunk = int(args.get("chunk_blocks") or min(max_cells, 4000))
+        chunk = int_arg(args, "chunk_blocks", min(max_cells, 4000), 1, max_cells)
         fixes = [
             {"pos": list(pos), "state": exp}
             for pos, exp, got, kind in mismatches
@@ -2346,10 +2393,10 @@ TOOLS = [
     },
     {
         "name": "verify",
-        "description": "Compare a region against a blueprint and report missing/wrong/extra blocks with positions. fix=true sends the corrections. Uses state-subset matching, so blocks whose connections the server computed (fences, stairs, walls) still pass.",
+        "description": "Compare a blueprint at from=build origin with the same rotation. Omit to for full coverage. INCOMPLETE blocks fixes. fix=true sends corrections. Uses state-subset matching, so blocks whose connections the server computed (fences, stairs, walls) still pass.",
         "inputSchema": _schema({
             "blueprint_file": {"type": "string"},
-            "from": XYZ, "to": XYZ,
+            "from": XYZ, "to": XYZ, "rotation": ROT,
             "fix": {"type": "boolean", "default": False},
             "strict_empty": {"type": "boolean", "default": False,
                              "description": "Treat blank cells as air, so blocks added there are reported too."},
@@ -2479,6 +2526,7 @@ for _tool in TOOLS:
         _tool["inputSchema"]["properties"]["protect"] = {
             "type": "boolean", "default": True, "description": "Keep the headroom free in later builds."}
 
+TOOLS.extend(diagnostics.tools(sys.modules[__name__]))
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 
 # The mod accepts these from scripts. A model is not offered them and cannot pass them through: when its design

@@ -16,6 +16,11 @@ public interface WorldView {
       return null;
    }
 
+   static boolean loaded(Level level, BlockPos pos) {
+      return level.isInWorldBounds(pos) && level.getChunkSource().getChunk(pos.getX() >> 4, pos.getZ() >> 4,
+         net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false) != null;
+   }
+
    static WorldView of(Level level) {
       return new WorldView() {
          @Override
@@ -25,7 +30,7 @@ public interface WorldView {
 
          @Override
          public boolean isLoaded(BlockPos pos) {
-            return level.isInWorldBounds(pos) && level.hasChunkAt(pos);
+            return loaded(level, pos);
          }
 
          @Override

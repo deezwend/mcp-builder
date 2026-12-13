@@ -282,3 +282,81 @@ smoke_test.py      canlı oyunla uçtan uca test (inşa + undo)
 | Build aniden "cancelled: left the world" | Oyuncu dünyadan çıktı; mod kuyruğu iptal eder. |
 | `verify` yanlış pozitif | `auto_connect` yüzünden fence/stair state'leri farklı olabilir; `verify` alt-küme eşleşmesi kullanır, yine de şüphede `scan(format="layers")`. |
 | Büyük scan yavaş/limit | `maxScanVolume` (32.768) ve 16.384 kolonluk `terrain` limiti; parçala. |
+
+## Mod 0.7.0 ve köprü 1.6.0 ile doğrulama
+
+Bu sürümde 38 araç vardı. Kurulumda `server.py`, `design.py` ve `diagnostics.py` aynı klasörde olmalı.
+Yeni mod yüklendikten sonra Minecraft'ı ve açık MCP oturumunu yeniden başlatın.
+Oyun kapalıyken de MCP araç listesi görünür. Eski mod bazı yeni çağrıları karşılayamaz.
+
+`verify` için `from` planın başlangıcıdır. İnşa sırasında kullanılan `rotation` değerini verin ve
+normalde `to` alanını boş bırakın. Dönen blok durumlarını Minecraft hesaplar.
+`coverage` yalnızca istenen hücreleri sayar. Boş karakterler için hava aramak isterseniz
+`strict_empty=true` kullanın. Yalnızca palette belirtilen özellikler karşılaştırılır.
+Tanımsız karakterler hatadır. Okunamayan hücre veya sıfır karşılaştırma varsa `INCOMPLETE`
+döner ve düzeltme gönderilmez. `fix=true` sonrasında tekrar doğrulayın.
+`check` yapısal sonucu ve ışık ölçümlerini ayrı verir.
+
+| Araç | Girdi ve sonuç |
+|---|---|
+| check_chunks | from, to ile okunabilir hücre sayısı ve eksik chunk koordinatları |
+| snapshot / diff | from, to ile alınan son 8 kayıt aynı köprü sürecinde tutulur. diff için snapshot_id verilir. Blok durumları ve takip edilen varlıklar karşılaştırılır. Sandık içeriği kaydedilmez. |
+| inspect_nbt | pos ya da uuid, isteğe bağlı fields dizisi. Sunucu debug sorgusu yetki gerektirir. JSON tipleri NBT sayısal türlerini birebir korumaz. |
+| check_accessibility | targets dizisindeki blok merkezlerine mevcut oyuncudan görüş ve erişim testi |
+| check_interior | from, to kutusuna zemin, duvar ve baş hizası dahil edilir. Dar geçitler, kapalı eşya çevreleri ve sandık kapağı riskleri yaklaşık bulunur. |
+| check_geometry | from, to ve axis (x veya z) ile blok türü simetrisi, tek hücrelik boşluklar ve bağlantısız bloklar |
+| check_fluid | from, to ve isteğe bağlı start ile akış yönleri, sınırdan çıkış riski ve tahmini sürüklenme yolu. Oyuncu fiziğini çalıştırmaz. |
+| check_display | from, to ve isteğe bağlı expected_count ile takibi yapılan display verileri ve görünürlük riskleri. Son görünümü ekran görüntüsüyle kontrol edin. |
+| check_stability | from, to kutusunu seconds süresince başlangıçla karşılaştırır. Örnekler arasındaki değişimler kaçabilir. |
+| trace_redstone | pos konumunda 1–400 istemci tick'i boyunca komşu sinyali ve durum değişimleri. Sunucu içindeki tüm geçişleri göremez. |
+| test_interaction | pos için nişan ve erişim. execute=true gerçek sağ tıklama gönderir. İki el boş olmalı, ekran menüsü kapalı olmalı, komutlar etkin olmalı. Eylem geri alınamayabilir. |
+| check_spawn | from, to ve mob ile zemini, varlık boyutlarına uygun alanı ve ışığı ölçer. Biyom, oyuncu mesafesi ve sunucu limitlerini sınamaz. |
+| test_farm | pos konumundaki tek kabın iki NBT ölçümünden net değişim ve saatlik tahmin. İsteğe bağlı item ve seconds. Harici giriş ve çıkışlar dahildir. |
+| check_performance | from, to ve seconds ile izlenen varlık yoğunluğu, istemci FPS ve ping. Sunucu TPS ve MSPT verisi içermez. |
+
+Yeni bölge analizleri en fazla 32.768 hücre kabul eder. check_interior, check_spawn ve check_fluid
+için sınır 1.024 hücredir. seconds 0,1–60 saniye arasındadır ve varsayılanı 5'tir.
+Raporların examples alanı örnekler içerir, toplam sayı count alanındadır.
+
+Çevrimdışı kontroller için `py -3 tools/test_diagnostics.py`, `py -3 tools/test_server.py`,
+`py -3 tools/test_shapes.py` ve mod dizininde `.\gradlew.bat build harness` çalıştırılır.
+
+## Mod 0.8.0 ve köprü 1.7.0 · Mimari ve iç mekân denetimi
+
+45 araç için köprü klasöründeki Python modüllerini birlikte kullanın. PNG için Pillow ve
+colors.json kullanılır. Bu bölümdeki araçlar gerçek dünyayı değiştirmez.
+
+1. `analyze_terrain` için dünya koordinatlarında from/to ve örneğin footprint=[17,13] verin.
+   target_y zemin seviyesi, road=[[x1,z1],[x2,z2]] yol uçlarıdır. En iyi beş aday için cut kazıyı,
+   fill dolguyu, foundation pozitif değerleri doldurulacak sütunları gösterir. Yol en çok bir blok
+   kot farkıyla ilerler. Ağaç ve çatılar yüzeye dahildir. Mağaralar örtülü boşluk adaylarıdır.
+   sampled_stride incelenen aday aralığıdır. Biyomlar mod 0.8.0 ile sütun yüzeyinde örneklenir.
+2. `simulate_build` için build ile aynı blueprint_file veya palette/layers, origin ve rotation verin.
+   dry_run planı taramanın bellek kopyasına uygulanır. Çevre payı bir bloktur. Giriş ve zemin
+   için daha geniş from/to verilebilir. En fazla 20.000 açık hücre işlenir. Son üç sahne aynı
+   süreçte tutulur. Otomatik rota birinci odadan diğerlerine gider ve geri döner. auto_walk=false
+   bunu kapatır. walk için yerel koordinatlar kullanılır. render=true metin katmanlarını verir.
+3. `analyze_structure`, `analyze_rooms`, `check_interior`, `preview_scene`, `simulate_redstone`,
+   `analyze_terrain` ve `audit_build` ya scene_id ya da from/to kabul eder. Sınır 131.072 hücredir.
+   Büyük bölgeler parça parça okunur ve zaman içinde değişebilir. Tarama sınırına uzanan açık
+   alanlar oda sayılmaz. Duvarlar, çatı, zemin ve dışarıdan bir sıra boşluk dahil edilmelidir.
+4. `check_interior` için headroom 2–6 arasındadır. rooms.examples içindeki target ayak konumu,
+   adjacent komşu oda numaralarıdır. issue_counts bulgu sayılarını, issues konumlu örnekleri
+   gösterir. Sandalye, sehpa, saksı, pencere hizası, zemin deliği, mum, koridor, kolon ve sahanlık
+   kontrolleri tahminidir. Kapı sırtlığı için iki raf veya minder gerekir. Sanal sahnede yeni
+   varlıklar ve minderler simüle edilmez. Açık planlarda oda sınırlarını görsel olarak doğrulayın.
+5. `preview_scene` için base_y ve cut_y dahil dünya yükseklikleridir. view seçenekleri
+   south_east, south_west, north_east, north_west. Görsel yaklaşık blok renk ve şekillerini gösterir.
+6. `simulate_redstone` devreyi 1–400 oyun tick'i boyunca modeller. Örnek inputs dizisi
+   `[{"pos":[1,64,2],"tick":0,"power":15},{"pos":[1,64,2],"tick":20,"power":0}]`.
+   Giriş seviyesi aynı noktadaki sonraki olaya kadar sabittir. transitions sırası tick, konum ve güçtür.
+   Yatay toz, repeater, comparator, observer, meşale, piston, bal ve slime desteklenir.
+   Dikey toz, güncelleme sırası, hareket eden devre ve quasi-connectivity tam modellenmez.
+   Gerçek düzenekte trace_redstone ile karşılaştırın.
+7. `audit_build` için canlı bölgede from/to, start (ayak konumu), blueprint_file, origin, rotation
+   ve seconds kullanın. İlk 40 odanın rotaları denenir. Yerel ışık, destek ve kararlılık sınırı
+   32.768 hücredir. FAIL engeli, INCOMPLETE eksik kontrolleri, WARN incelenecek bulguları gösterir.
+   PASS rapor kapsamı içindir. Sanal denetimde canlı ölçümler eksiktir. Akış ve düşme riskleri statiktir.
+
+`py -3 tools/test_planning.py` çevrimdışı testleri çalıştırır. 25591 portundaki ayrı test
+istemcisine MCPBUILDER_URL ve MCPBUILDER_CONFIG ile bağlanıldığında --game eklenebilir.

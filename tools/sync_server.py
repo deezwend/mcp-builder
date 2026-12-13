@@ -19,6 +19,7 @@ SHARE = ROOT / "mcpbuilder-share" / "mcp-server"
 def main() -> int:
     check = "--check" in sys.argv
     files = sorted(p for p in SOURCE.iterdir() if p.is_file() and p.suffix in (".py", ".md"))
+    files.append(ROOT / "mcshape" / "colors.json")
     differing = 0
     for target in (LIVE, SHARE):
         if not target.is_dir():
