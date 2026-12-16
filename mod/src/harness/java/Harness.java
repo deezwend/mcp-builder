@@ -29,6 +29,7 @@ public final class Harness {
       WindowChecks.run();
       ThinChecks.run();
       SafetyChecks.run();
+      FeatureChecks.run();
       BlockData.run(List.of(args).contains("dump"));
       CompilerCrossCheck.run();
       System.out.println();

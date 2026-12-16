@@ -100,6 +100,20 @@ public final class Diagnostics {
       }
    }
 
+   /** Server NBT of an entity by its network id, or null when the server does not answer. Not on the client thread. */
+   static synchronized CompoundTag entityTag(int id) throws Exception {
+      var result = new CompletableFuture<CompoundTag>();
+      onClient(() -> {
+         self().connection.getDebugQueryHandler().queryEntityTag(id, tag -> result.complete(tag == null ? new CompoundTag() : tag));
+         return true;
+      });
+      try {
+         return result.get(3, TimeUnit.SECONDS);
+      } catch (TimeoutException ex) {
+         return null;
+      }
+   }
+
    static JsonElement display(Entity e) {
       var data = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
       e.saveWithoutId(data);

@@ -55,6 +55,20 @@ public final class BlockData {
       return tag.isEmpty() ? null : tag;
    }
 
+   /** Whether the items in a container are the ones described by snbt (null: there is nothing to compare with). */
+   public static boolean sameItems(CompoundTag tag, String snbt) {
+      if (snbt == null) {
+         return false;
+      }
+
+      try {
+         Tag expected = net.minecraft.nbt.TagParser.parseCompoundFully(snbt).get("Items");
+         return expected != null && expected.equals(tag.get("Items"));
+      } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+         return false;
+      }
+   }
+
    public static CompoundTag withoutPosition(CompoundTag tag) {
       CompoundTag copy = tag.copy();
       for (String key : new String[]{"id", "x", "y", "z", "keepPacked"}) {

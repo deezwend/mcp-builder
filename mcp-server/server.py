@@ -37,10 +37,11 @@ from pathlib import Path
 
 import aging
 import design
+import views
 import diagnostics
 
 SERVER_NAME = "mcpbuilder-hermes"
-SERVER_VERSION = "1.8.0"
+SERVER_VERSION = "1.9.0"
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PORT = 25590
 
@@ -79,6 +80,12 @@ Prefer the intent tools for tricky geometry:
   gates. Round shapes: pass center + radius (and start_angle/end_angle for an arc); never compute a circle by hand.
 - window: builds flat, arched, pointed_arch, round, or transom windows with zero see-through slits (recessed or protruding).
 - detail: trapdoor shutters, sills, cornices, planter edges and tabletops without choosing facing/half/open.
+- display: text on a wall, scoreboards, products on a shelf. Never write summon NBT for display entities by hand.
+- move: relocate or duplicate something already built, with its chests, signs and display entities.
+- views: look at a finished build from all sides, or at a room from its four corners, in one call.
+
+A finished build is compared with the world (mod 0.10.0): "NOT FINISHED: n blocks are not as planned" means the
+build is not done, whatever the command count says.
 
 Blocks use command syntax: minecraft:oak_stairs[facing=north,half=bottom].
 Only specify the properties you care about; auto_connect computes fence/wall/pane connections,
@@ -645,6 +652,23 @@ def render_terrain(terrain: dict, show_heights: bool = False) -> str:
     return "\n".join(lines)
 
 
+def format_placed(check: dict) -> list[str]:
+    """What the mod found when it compared the world with the plan after the build (mod 0.10.0+)."""
+    checked, wrong, unloaded = (int(check.get(k) or 0) for k in ("checked", "wrong", "unloaded"))
+    lines = []
+    if wrong:
+        lines.append(f"  NOT FINISHED: {wrong} of {checked} blocks are not in the world as planned. Look at why before "
+                     "going on (protection plugin, falling block, missing support, somebody building here):")
+        lines += [f"    {line}" for line in (check.get("examples") or [])[:12]]
+        if wrong > 12:
+            lines.append(f"    ... and {wrong - min(12, len(check.get('examples') or []))} more")
+    elif checked:
+        lines.append(f"  checked in the world: all {checked} blocks are as planned")
+    if unloaded:
+        lines.append(f"  {unloaded} block(s) could not be checked: their chunks are not loaded")
+    return lines
+
+
 def summarize_job(obj: dict) -> str:
     if not isinstance(obj, dict):
         return str(obj)
@@ -667,6 +691,8 @@ def summarize_job(obj: dict) -> str:
                 "kept_changed_blocks", "removing_entities"):
         if key in obj:
             lines.append(f"  {key}: {obj[key]}")
+    if obj.get("placed_check"):
+        lines += format_placed(obj["placed_check"])
     if obj.get("skipped"):
         lines.append("  block data that could not be written:")
         lines += [f"    - {line}" for line in obj["skipped"][:15]]
@@ -1116,6 +1142,7 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
     total_cells = 0
     commands = succeeded = failed = 0
     errors = []
+    placed = {"checked": 0, "wrong": 0, "unloaded": 0, "examples": []}
     acc = {
         "gap_fixes": [], "glazing_fixes": [], "door_fixes": [], "stair_fixes": [], "doorway_fixes": [], "corner_fixes": [],
         "seats": [], "incomplete_parts": [], "support_issues": [], "issue_sigs": set(),
@@ -1153,6 +1180,10 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
             succeeded += int(res.get("succeeded") or 0)
             failed += int(res.get("failed") or 0)
             errors += (res.get("errors") or [])[:5]
+            check = res.get("placed_check") or {}
+            for key in ("checked", "wrong", "unloaded"):
+                placed[key] += int(check.get(key) or 0)
+            placed["examples"] += check.get("examples") or []
             _merge_tile_report(acc, res)
             state = str(res.get("state") or "")
             if state.startswith("cancelled"):
@@ -1194,6 +1225,7 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
     if errors:
         lines.append("errors:")
         lines += [f"  - {e}" for e in errors[:8]]
+    lines += format_placed(placed)
     lines += _format_tile_reports(acc)
     return "\n".join(lines), True
 
@@ -1692,6 +1724,63 @@ def t_screenshot(args):
     return {"content": content, "isError": False}
 
 
+def t_display(args):
+    if not _mod_has("build_display"):
+        raise ToolInput("display needs MCP Builder mod 0.10.0 or newer, and the running game has an older one. Nothing was sent.")
+    payload = {k: v for k, v in args.items() if k != "wait_seconds" and v is not None}
+    res = mod_tool("build_display", payload, timeout=130)
+    mark_mutation()
+    lines = [summarize_job(res)]
+    for item in res.get("displays") or []:
+        size = ""
+        if item.get("width") is not None:
+            size = f", {item['width']} x {item['height']} blocks"
+        lines.append(f"  {item.get('kind')} at {item.get('pos')}{size}  uuid {item.get('uuid')}")
+    missing = res.get("not_seen") or []
+    if missing:
+        lines.append(f"  NOT FINISHED: {len(missing)} display(s) did not appear in the world:")
+        lines += [f"    {line}" for line in missing[:12]]
+    return "\n".join(lines)
+
+
+def t_move(args):
+    if not _mod_has("move_region"):
+        raise ToolInput("move needs MCP Builder mod 0.10.0 or newer, and the running game has an older one. Nothing was sent.")
+    payload = {"from": pos_arg(args, "from"), "to": pos_arg(args, "to")}
+    if (args.get("dest") is None) == (args.get("offset") is None):
+        raise ToolInput("Give either 'dest' (new lowest north-west corner) or 'offset' ([dx, dy, dz]).")
+    for key in ("dest", "offset"):
+        if args.get(key) is not None:
+            payload[key] = pos_arg(args, key)
+    for key in ("mode", "dry_run", "entities", "allow_container_loss"):
+        if args.get(key) is not None:
+            payload[key] = args[key]
+    res = mod_tool("move_region", payload, timeout=170)
+    if not payload.get("dry_run"):
+        mark_mutation()
+    if res.get("dry_run"):
+        lines = ["DRY RUN - nothing was changed"]
+    else:
+        lines = [summarize_job(finished_job(res, int_arg(args, "wait_seconds", 60, 0, 75)))]
+    for key in ("blocks_to_change", "block_data", "entities", "destination_blocks_replaced"):
+        if res.get(key) is not None:
+            lines.append(f"  {key}: {res[key]}")
+    lines += [f"  note: {note}" for note in res.get("notes") or []]
+    return "\n".join(lines)
+
+
+def finished_job(res, wait_seconds: int):
+    """The final status of a job that may still have been running when the mod answered."""
+    if isinstance(res, dict) and res.get("state") == "running":
+        st = wait_job(wait_seconds)
+        return st.get("current") or st.get("last_finished") or st
+    return res
+
+
+def t_views(args):
+    return views.take(sys.modules[__name__], args)
+
+
 def t_build(args):
     wait_seconds = int_arg(args, "wait_seconds", 45, 0, 75)
     resume = bool_arg(args, "resume", False)
@@ -2163,14 +2252,19 @@ def t_undo(args):
     if bool_arg(args, "list", False):
         res = mod_tool("undo", {"list": True}, timeout=30)
         hist = (res or {}).get("history") or []
-        lines = [f"undo history: {len(hist)} entries"]
-        for e in hist[:20]:
+        lines = [f"undo history: {len(hist)} entries, newest first"]
+        for e in hist[:40]:
+            extra = "".join(f" {k}={e[k]}" for k in ("entities", "when", "at") if e.get(k))
             lines.append(
                 f"  undo_id={e.get('undo_id')} {e.get('label')} blocks={e.get('blocks')} "
-                f"dimension={e.get('dimension')}"
+                f"dimension={e.get('dimension')}{extra}"
             )
         return "\n".join(lines)
     payload = {"steps": int_arg(args, "steps", 1, 1, 50)}
+    if args.get("id") is not None:
+        if not _mod_has("move_region"):
+            raise ToolInput("Undoing one entry by id needs MCP Builder mod 0.10.0 or newer. Nothing was undone.")
+        payload = {"id": int_arg(args, "id", 0, 1)}
     for key in ("changed", "allow_container_loss"):
         if args.get(key) is not None:
             payload[key] = args[key]
@@ -2478,7 +2572,7 @@ TOOLS = [
     },
     {
         "name": "undo",
-        "description": "Undo the most recent build operations and summons. If somebody changed the built blocks since, nothing is undone and the blocks are listed: ask the user, then pass changed=keep or changed=overwrite. list=true shows the undo history.",
+        "description": "Undo the most recent build operations and summons. The history survives a restart of the game. If somebody changed the built blocks since, nothing is undone and the blocks are listed: ask the user, then pass changed=keep or changed=overwrite. list=true shows the undo history.",
         "inputSchema": _schema({
             "steps": {"type": "integer", "default": 1, "maximum": 50},
             "list": {"type": "boolean", "default": False},
@@ -2486,6 +2580,7 @@ TOOLS = [
                         "description": "Blocks that are no longer what the build placed: keep them and undo the rest, or overwrite them."},
             "allow_container_loss": {"type": "boolean", "default": False,
                                      "description": "Undo even if it removes a container that has items in it now."},
+            "id": {"type": "integer", "description": "Undo this one entry from the list instead of the newest ones. Refused while a newer entry touches the same blocks."},
         }),
         "handler": t_undo,
     },
@@ -2604,6 +2699,75 @@ for _tool in TOOLS:
     if _tool["name"] == "stairs":
         _tool["inputSchema"]["properties"]["protect"] = {
             "type": "boolean", "default": True, "description": "Keep the headroom free in later builds."}
+
+TOOLS.append({
+    "name": "views",
+    "description": "Look at a build from several sides in one call and one picture. from/to = the box of the build or "
+                   "room. mode=outside: the four sides, from above and one diagonal. mode=inside: from the four upper "
+                   "corners of the room (give the inner air space). Use it before handing over a build.",
+    "inputSchema": _schema({
+        "from": XYZ, "to": XYZ,
+        "mode": {"type": "string", "enum": ["outside", "inside"], "default": "outside"},
+        "tile_width": {"type": "integer", "minimum": 256, "maximum": 960, "default": 512},
+        "wait_ticks": {"type": "integer", "minimum": 5, "maximum": 200, "default": 30},
+    }, ["from", "to"]),
+    "handler": t_views,
+})
+
+_NUMBERS = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+TOOLS += [
+    {
+        "name": "display",
+        "description": "Text, block and item display entities without writing summon NBT: position, scale, facing and "
+                       "command splitting are done for you, and the result is checked in the world. Each entry of "
+                       "displays has kind=text|block|item. Text on a wall: {kind:'text', text:'GS 5-2', wall:[x,y,z], "
+                       "face:'south', height:3} puts 3-block-tall letters centred on that face of that wall block. "
+                       "Free placement: at:[x,y,z] (decimals) with face or billboard:true. Block: {kind:'block', "
+                       "block:'minecraft:gold_block', at:[x,y,z] (centre of its bottom), size:[0.3,0.2,0.3]}. Item: "
+                       "{kind:'item', item:'minecraft:apple', at:[x,y,z], size:0.5}. Give a tag to remove them later "
+                       "with remove_tag. Undo removes what one call created.",
+        "inputSchema": _schema({
+            "displays": {"type": "array", "maxItems": 512, "items": _schema({
+                "kind": {"type": "string", "enum": ["text", "block", "item"]},
+                "text": {"type": "string", "description": "Text; line breaks allowed."},
+                "block": {"type": "string"}, "item": {"type": "string"},
+                "wall": {**XYZ, "description": "The wall block the display sits on; needs face."},
+                "face": {"type": "string", "enum": ["north", "south", "east", "west"],
+                         "description": "The side it is read from."},
+                "at": {**_NUMBERS, "description": "Exact position instead of wall."},
+                "offset": {**_NUMBERS, "description": "Fine shift [right, up, out] in blocks, as seen by the reader."},
+                "height": {"type": "number", "description": "text: height of a capital letter in blocks (default 0.5)."},
+                "max_width": {"type": "number", "description": "text: shrink until the longest line fits this many blocks."},
+                "size": {"description": "block: [width, height, depth] in blocks. item: one number."},
+                "color": {"type": "string", "description": "text: colour name or #rrggbb."},
+                "bold": {"type": "boolean"},
+                "background": {"type": "string", "description": "text: none or #aarrggbb / #rrggbb."},
+                "glow": {"type": "boolean", "description": "Full brightness, readable in the dark."},
+                "billboard": {"type": "boolean", "description": "Always turn toward the viewer."},
+            }, ["kind"])},
+            "tag": {"type": "string", "description": "Scoreboard tag for all of them: letters, digits, _ - ."},
+            "remove_tag": {"type": "string", "description": "Instead of creating: remove all display entities with this tag."},
+        }),
+        "handler": t_display,
+    },
+    {
+        "name": "move",
+        "description": "Move or copy a built box somewhere else in one step: blocks, sign text, banners, heads, chest "
+                       "contents and display entities. from/to = the box; dest = new lowest north-west corner, or "
+                       "offset = [dx,dy,dz]. mode=move clears the old place, mode=copy leaves it. Everything inside the "
+                       "destination box is replaced, air included, so dry_run first. One undo brings it all back.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ, "dest": XYZ, "offset": XYZ,
+            "mode": {"type": "string", "enum": ["move", "copy"], "default": "move"},
+            "entities": {"type": "boolean", "default": True, "description": "Take display entities along."},
+            "dry_run": {"type": "boolean", "default": False},
+            "allow_container_loss": {"type": "boolean", "default": False,
+                                     "description": "Go on although containers with items are overwritten or cannot be read. Only if the user says so."},
+            "wait_seconds": {"type": "integer", "default": 60, "maximum": 75},
+        }, ["from", "to"]),
+        "handler": t_move,
+    },
+]
 
 TOOLS.extend(diagnostics.tools(sys.modules[__name__]))
 TOOL_MAP = {t["name"]: t for t in TOOLS}

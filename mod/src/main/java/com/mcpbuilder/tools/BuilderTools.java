@@ -14,6 +14,7 @@ import com.mcpbuilder.walk.Passage;
 import com.mcpbuilder.walk.ProtectedAreas;
 import com.mcpbuilder.world.AutoConnector;
 import com.mcpbuilder.world.BlockData;
+import com.mcpbuilder.world.CommandGuard;
 import com.mcpbuilder.world.SummonCommand;
 import com.mcpbuilder.world.UndoRules;
 import com.mcpbuilder.world.Details;
@@ -171,7 +172,8 @@ public final class BuilderTools {
       in search_blocks and in replace_filter (e.g. replace_filter ["#minecraft:replaceable"] to only
       build into air, grass, flowers, snow and water and never destroy existing structures).
       """;
-   private final UndoHistory undo = new UndoHistory(Config.UNDO_HISTORY::getAsInt);
+   private final UndoHistory undo = new UndoHistory(Config.UNDO_HISTORY::getAsInt,
+      Minecraft.getInstance().gameDirectory.toPath().resolve("config").resolve("mcpbuilder-undo"));
    private ProtectedAreas protectedAreas;
 
    private BuilderTools() {
@@ -552,9 +554,10 @@ public final class BuilderTools {
       tools.add(
          new Tool(
             "undo",
-            "Undo the most recent build operations and summons. Block states come back, and so do sign text, banner patterns and heads that were overwritten. Nothing is undone when blocks were changed by somebody since the build, unless 'changed' says what to do with them. With list=true only shows the history.",
+            "Undo the most recent build operations and summons. Block states come back, and so do sign text, banner patterns and heads that were overwritten. Nothing is undone when blocks were changed by somebody since the build, unless 'changed' says what to do with them. The history is kept on disk. With list=true only shows the history.",
             Schema.object()
                .prop("steps", Schema.integer("How many operations to undo (default 1)."), false)
+               .prop("id", Schema.integer("Undo this one entry instead. Refused while a newer entry touches the same blocks."), false)
                .prop("list", Schema.bool("Only list the undo history."), false)
                .prop("changed", Schema.enumOf("Blocks that are no longer what the build placed: refuse (default), keep them and undo the rest, or overwrite them.", "refuse", "keep", "overwrite"), false)
                .prop("allow_container_loss", containerLossArg, false)
@@ -694,6 +697,8 @@ public final class BuilderTools {
       }
 
       Diagnostics.register(tools);
+      DisplayTool.register(tools, this.undo);
+      MoveTool.register(tools, this.undo, (level, states) -> this.violations(level, WorldView.of(level), states));
       tools.add(new Tool("read_block_data",
          "Sign text, banner patterns, heads, decorated pots and container items in a box, as SNBT per position. Container items need permission for server NBT queries.",
          Schema.object().prop("from", Schema.xyz("First corner (world coords)."), true)
@@ -1268,7 +1273,7 @@ public final class BuilderTools {
                info.addProperty("protected_zone", extra.protect.name);
             }
 
-            return BuildQueue.enqueue(extra.label, plan.commands(), info);
+            return BuildQueue.enqueue(extra.label, plan.commands(), info, placed);
          };
          return containers.isEmpty()
             ? new Planned(commit.apply(Map.of()), null, null, null)
@@ -1294,14 +1299,14 @@ public final class BuilderTools {
       return planned.report();
    }
 
-   private static void requireWorld(Args args, ClientLevel level) {
+   static void requireWorld(Args args, ClientLevel level) {
       if (args.has("expect_world") && !args.string("expect_world").equals(worldKey(level))) {
          throw new ToolException("Nothing was sent: this belongs to " + args.string("expect_world") + " but the player is now in "
             + worldKey(level) + ". Go back there first.");
       }
    }
 
-   private static boolean holdsItems(ClientLevel level, BlockPos pos) {
+   static boolean holdsItems(ClientLevel level, BlockPos pos) {
       if (!WorldView.loaded(level, pos) || !level.getBlockState(pos).hasBlockEntity()) {
          return false;
       }
@@ -1310,7 +1315,7 @@ public final class BuilderTools {
       return entity != null && BlockData.holdsItems(entity);
    }
 
-   private static String visibleData(ClientLevel level, BlockPos pos) {
+   static String visibleData(ClientLevel level, BlockPos pos) {
       if (!WorldView.loaded(level, pos) || !level.getBlockState(pos).hasBlockEntity()) {
          return null;
       }
@@ -1328,7 +1333,16 @@ public final class BuilderTools {
     * A setblock over a chest deletes what is in it. Asks the server what these containers hold and refuses while
     * any of them holds something or cannot be read. Returns their contents (SNBT) for undo. Not on the client thread.
     */
-   private static Map<BlockPos, String> guardContainers(List<BlockPos> containers, boolean allowLoss, String refusal) throws Exception {
+   static Map<BlockPos, String> guardContainers(List<BlockPos> containers, boolean allowLoss, String refusal) throws Exception {
+      return guardContainers(containers, allowLoss, refusal, Map.of());
+   }
+
+   /**
+    * @param ours contents (SNBT) that the operation being undone put there; a container that still holds exactly those
+    *             items is replaced without asking
+    */
+   static Map<BlockPos, String> guardContainers(List<BlockPos> containers, boolean allowLoss, String refusal, Map<BlockPos, String> ours)
+      throws Exception {
       Map<BlockPos, String> contents = new HashMap<>();
       List<String> full = new ArrayList<>();
       List<String> unknown = new ArrayList<>();
@@ -1346,7 +1360,7 @@ public final class BuilderTools {
 
          if (tag == null) {
             unknown.add(pos.toShortString());
-         } else if (BlockData.hasContents(tag)) {
+         } else if (BlockData.hasContents(tag) && !BlockData.sameItems(tag, ours.get(pos))) {
             full.add(pos.toShortString());
             contents.put(pos, BlockData.withoutPosition(tag).toString());
          }
@@ -1676,7 +1690,7 @@ public final class BuilderTools {
    }
 
    /** Whether this server's setblock and fill commands accept the trailing "strict". */
-   private static boolean strictSupported() {
+   static boolean strictSupported() {
       ClientPacketListener connection = mc().getConnection();
       if (connection == null) {
          return false;
@@ -1705,7 +1719,7 @@ public final class BuilderTools {
       return this.protectedAreas;
    }
 
-   private static String worldKey(ClientLevel level) {
+   static String worldKey(ClientLevel level) {
       Minecraft mc = mc();
       String world = mc.getCurrentServer() != null
          ? mc.getCurrentServer().ip
@@ -1714,23 +1728,28 @@ public final class BuilderTools {
    }
 
    private List<String> violations(ClientLevel level, WorldView world, CommandPlanner.Plan plan) {
+      Map<BlockPos, BlockState> overlay = new HashMap<>();
+      plan.toPlace().forEach((pos, target) -> {
+         if (plan.previous().get(pos) != target.state()) {
+            overlay.put(pos, target.state());
+         }
+      });
+      return this.violations(level, world, overlay);
+   }
+
+   private List<String> violations(ClientLevel level, WorldView world, Map<BlockPos, BlockState> overlay) {
       String key = worldKey(level);
       if (this.areas().zones(key).isEmpty()) {
          return List.of();
       }
 
       ProtectedAreas.Lookup lookup = this.areas().lookup(key);
-      Map<BlockPos, BlockState> overlay = new HashMap<>();
-      plan.toPlace().forEach((pos, target) -> overlay.put(pos, target.state()));
       AutoConnector.VirtualLevelReader reader = AutoConnector.reader(world, overlay);
       List<String> out = new ArrayList<>();
 
       for (Entry<BlockPos, BlockState> e : overlay.entrySet()) {
          BlockPos pos = e.getKey();
          BlockState state = e.getValue();
-         if (plan.previous().get(pos) == state) {
-            continue;
-         }
 
          double[][] boxes = WalkWorld.boxes(state, reader, pos);
          ProtectedAreas.Need here = lookup.at(pos.getX(), pos.getY(), pos.getZ());
@@ -1814,7 +1833,7 @@ public final class BuilderTools {
       return o;
    }
 
-   private static JsonElement waitFor(BuildQueue.Job job, int seconds) throws Exception {
+   static JsonElement waitFor(BuildQueue.Job job, int seconds) throws Exception {
       try {
          return (JsonElement)job.done().get(seconds, TimeUnit.SECONDS);
       } catch (TimeoutException e) {
@@ -2086,9 +2105,12 @@ public final class BuilderTools {
          throw new ToolException("changed must be refuse, keep or overwrite");
       }
 
-      UndoPlan plan = onClient(() -> this.planUndo(steps, changed));
+      Integer id = args.has("id") ? args.integer("id", 0) : null;
+      UndoPlan plan = onClient(() -> this.planUndo(steps, id, changed));
       // Contents of containers that the undo removes are only lost with permission.
-      guardContainers(plan.containers(), args.bool("allow_container_loss", false), "Nothing was undone");
+      Map<BlockPos, String> ours = new HashMap<>();
+      plan.entries().forEach(entry -> ours.putAll(entry.placedData()));
+      guardContainers(plan.containers(), args.bool("allow_container_loss", false), "Nothing was undone", ours);
       List<BuildQueue.Job> jobs = onClient(() -> {
          ClientLevel level = level();
          if (level != plan.level()) {
@@ -2100,7 +2122,14 @@ public final class BuilderTools {
          for (int i = 0; i < plan.entries().size(); i++) {
             UndoHistory.Entry entry = plan.entries().get(i);
             Map<BlockPos, BlockState> restore = plan.restore().get(i);
-            List<String> commands = new ArrayList<>(CommandPlanner.restoreCommands(restore, strictSupported()));
+            List<String> commands = new ArrayList<>();
+            restore.keySet().forEach(pos -> {
+               // A container that is put back in the same state would keep what is in it now.
+               if (entry.placedData().containsKey(pos) || entry.data().containsKey(pos) && holdsItems(level, pos)) {
+                  commands.add(clearCommand(pos));
+               }
+            });
+            commands.addAll(CommandPlanner.restoreCommands(restore, strictSupported()));
             JsonArray skipped = new JsonArray();
             entry.data().forEach((pos, snbt) -> {
                if (restore.containsKey(pos)) {
@@ -2108,7 +2137,8 @@ public final class BuilderTools {
                }
             });
             String kill = hasCommand("minecraft:kill") ? "minecraft:kill " : "kill ";
-            entry.entities().forEach(id -> commands.add(kill + id));
+            entry.entities().forEach(uuid -> commands.add(kill + uuid));
+            entry.moved().forEach((uuid, from) -> commands.add(teleportCommand(uuid, from[0], from[1], from[2])));
             JsonObject info = new JsonObject();
             info.addProperty("undo_of", entry.id());
             info.addProperty("restoring_blocks", restore.size());
@@ -2125,7 +2155,7 @@ public final class BuilderTools {
             }
 
             this.undo.remove(entry);
-            BuildQueue.Job job = BuildQueue.enqueue("undo " + entry.label(), commands, info);
+            BuildQueue.Job job = BuildQueue.enqueue("undo " + entry.label(), commands, info, restore);
             // An undo that was cut short has to stay possible.
             job.done().thenAccept(status -> {
                if (status.get("state").getAsString().startsWith("cancelled")) {
@@ -2151,10 +2181,40 @@ public final class BuilderTools {
       return o;
    }
 
-   private UndoPlan planUndo(int steps, String changed) {
+   static String clearCommand(BlockPos pos) {
+      return "setblock " + pos.getX() + " " + pos.getY() + " " + pos.getZ() + " minecraft:air" + (strictSupported() ? " strict" : "");
+   }
+
+   static String teleportCommand(java.util.UUID entity, double x, double y, double z) {
+      return (hasCommand("minecraft:tp") ? "minecraft:tp " : "tp ") + entity + " " + decimal(x) + " " + decimal(y) + " " + decimal(z);
+   }
+
+   private static String decimal(double value) {
+      // Always with a point: the game reads a bare integer as the middle of that block.
+      return String.format(java.util.Locale.ROOT, "%.4f", value);
+   }
+
+   private UndoPlan planUndo(int steps, Integer id, String changed) {
       ClientLevel level = level();
       requireCommand("setblock");
-      List<UndoHistory.Entry> entries = this.undo.peek(steps);
+      List<UndoHistory.Entry> entries;
+      if (id == null) {
+         entries = this.undo.peek(steps);
+      } else {
+         UndoHistory.Entry entry = this.undo.find(id);
+         if (entry == null) {
+            throw new ToolException("Nothing was undone: there is no undo entry " + id + ". Use list=true.");
+         }
+
+         List<UndoHistory.Entry> newer = this.undo.newerTouching(entry);
+         if (!newer.isEmpty()) {
+            throw new ToolException("Nothing was undone: newer entries changed some of the same blocks and have to be undone first: "
+               + newer.stream().map(e -> e.id() + " (" + e.label() + ")").toList());
+         }
+
+         entries = List.of(entry);
+      }
+
       String here = worldKey(level);
 
       for (UndoHistory.Entry entry : entries) {
@@ -2185,7 +2245,7 @@ public final class BuilderTools {
             }
 
             cells.put(pos, before);
-            if (!after.containsKey(pos) && now != before && holdsItems(level, pos)) {
+            if (!after.containsKey(pos) && (now != before || entry.placedData().containsKey(pos)) && holdsItems(level, pos)) {
                containers.add(pos);
             }
 
@@ -2203,7 +2263,7 @@ public final class BuilderTools {
       return new UndoPlan(level, entries, restore, new ArrayList<>(containers));
    }
 
-   private static boolean hasCommand(String name) {
+   static boolean hasCommand(String name) {
       ClientPacketListener connection = mc().getConnection();
       return connection != null && connection.getCommands().getRoot().getChild(name) != null;
    }
@@ -2211,7 +2271,11 @@ public final class BuilderTools {
    private JsonElement runCommand(Args args) throws Exception {
       String command = args.string("command").trim();
       String cmd = command.startsWith("/") ? command.substring(1) : command;
-      String refused = RawCommands.refusal(cmd);
+      String refused = CommandGuard.refusal(cmd);
+      if (refused == null) {
+         refused = RawCommands.refusal(cmd);
+      }
+
       if (refused != null) {
          throw new ToolException(refused);
       }
@@ -2495,7 +2559,7 @@ public final class BuilderTools {
       return new BuilderTools.Frame(args.pos("origin", BlockPos.ZERO), rotation(args.string("rotation", "none")));
    }
 
-   private static void requireCommand(String name) {
+   static void requireCommand(String name) {
       ClientPacketListener connection = mc().getConnection();
       if (connection == null || connection.getCommands().getRoot().getChild(name) == null) {
          throw new ToolException(

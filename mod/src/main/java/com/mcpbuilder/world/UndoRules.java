@@ -29,14 +29,14 @@ public final class UndoRules {
          return false;
       }
 
-      String a = path(block);
-      String b = path(placed.getBlock());
-      if (SOIL.contains(a) && SOIL.contains(b)) {
-         return false;
-      }
+      return !sameMaterial(block, placed.getBlock());
+   }
 
-      // Copper that oxidized or was waxed since.
-      return !unaged(a).equals(unaged(b));
+   /** Two blocks the game itself turns into each other: grass and dirt, copper as it oxidizes or is waxed. */
+   static boolean sameMaterial(Block one, Block other) {
+      String a = path(one);
+      String b = path(other);
+      return SOIL.contains(a) && SOIL.contains(b) || unaged(a).equals(unaged(b));
    }
 
    private static String path(Block block) {

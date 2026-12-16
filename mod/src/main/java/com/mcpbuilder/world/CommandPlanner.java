@@ -234,6 +234,19 @@ public final class CommandPlanner {
       return toCommands(targets, strict);
    }
 
+   /**
+    * Commands that put exactly these states into the world, for blocks that already stood somewhere like this. With
+    * strict none of them causes a block update, so nothing pops off while its neighbours are still on the way.
+    */
+   public static List<String> exactCommands(Map<BlockPos, BlockState> states, boolean strict) {
+      List<String> commands = restoreCommands(states, strict);
+      if (!strict) {
+         return commands;
+      }
+
+      return commands.stream().map(command -> command.endsWith(" strict") ? command : command + " strict").toList();
+   }
+
    private static boolean matches(BlockState existing, CommandPlanner.Target target) {
       if (target.explicit() == null) {
          return existing == target.state();

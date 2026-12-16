@@ -118,6 +118,8 @@ def containers():
 def changed_blocks():
     print("undo after the player built on top")
     row = [[x, 100, 8, "minecraft:stone"] for x in range(2, 5)]
+    command("fill 2 100 8 4 100 8 minecraft:air")  # an earlier run leaves its gold block here
+    time.sleep(1)
     place(row)
     before = history()
     command("setblock 3 100 8 minecraft:gold_block")

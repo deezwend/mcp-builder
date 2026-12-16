@@ -4,6 +4,13 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcpbuilder.Config;
+import com.mcpbuilder.mcp.ToolException;
+import com.mcpbuilder.world.CommandGuard;
+import com.mcpbuilder.world.PlacementCheck;
+import com.mcpbuilder.world.WorldView;
+import java.util.Map;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.state.BlockState;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -21,6 +28,9 @@ import net.neoforged.neoforge.client.event.ClientTickEvent.Post;
 public final class BuildQueue {
    private static final int GRACE_TICKS = 30;
    private static final int MAX_REPORTED_ERRORS = 15;
+   /** Block updates arrive a moment after the command feedback; a slow server gets this long to catch up. */
+   private static final int SETTLE_TICKS = 10;
+   private static final int SETTLE_LIMIT_TICKS = 60;
    private static final Deque<BuildQueue.Job> queue = new ArrayDeque<>();
    private static BuildQueue.Job current;
    private static BuildQueue.Job last;
@@ -32,7 +42,22 @@ public final class BuildQueue {
    }
 
    public static BuildQueue.Job enqueue(String label, List<String> commands, JsonObject plan) {
+      return enqueue(label, commands, plan, null);
+   }
+
+   /**
+    * @param expected the blocks that should stand in the world afterwards, compared with it before the job reports done
+    */
+   public static BuildQueue.Job enqueue(String label, List<String> commands, JsonObject plan, Map<BlockPos, BlockState> expected) {
+      for (String command : commands) {
+         String refused = CommandGuard.refusal(command);
+         if (refused != null) {
+            throw new ToolException(refused + "\nNone of the " + commands.size() + " command(s) of '" + label + "' was sent: " + command);
+         }
+      }
+
       BuildQueue.Job job = new BuildQueue.Job(nextId++, label, commands, plan);
+      job.expected = expected == null || expected.isEmpty() ? null : expected;
       if (commands.isEmpty()) {
          job.done.complete(job.status("done"));
          last = job;
@@ -131,7 +156,7 @@ public final class BuildQueue {
             }
          } else {
             boolean allAnswered = current.succeeded + current.failed + current.noChange >= current.commands.size();
-            if (allAnswered || --current.grace <= 0) {
+            if ((allAnswered || --current.grace <= 0) && settled(current, mc)) {
                current.done.complete(current.status("done"));
                last = current;
                current = null;
@@ -142,6 +167,26 @@ public final class BuildQueue {
             cancelAll("left the world");
          }
       }
+   }
+
+   /** Compares the world with the plan; the job waits while blocks are still missing and there is time left. */
+   private static boolean settled(BuildQueue.Job job, Minecraft mc) {
+      if (job.expected == null || mc.level == null) {
+         return true;
+      }
+
+      int tick = ++job.settle;
+      if (tick < SETTLE_TICKS || tick % 5 != 0) {
+         return false;
+      }
+
+      PlacementCheck.Result result = PlacementCheck.compare(WorldView.of(mc.level), job.expected);
+      if (result.wrong() > 0 && tick < SETTLE_LIMIT_TICKS) {
+         return false;
+      }
+
+      job.plan.add("placed_check", result.toJson());
+      return true;
    }
 
    private static void cancelElsewhere(Object level) {
@@ -233,6 +278,8 @@ public final class BuildQueue {
       int noChange;
       int failed;
       int grace = 30;
+      int settle;
+      Map<BlockPos, BlockState> expected;
       final List<String> errors = new ArrayList<>();
 
       Job(int id, String label, List<String> commands, JsonObject plan) {

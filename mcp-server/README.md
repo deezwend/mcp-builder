@@ -385,3 +385,20 @@ istemcisine MCPBUILDER_URL ve MCPBUILDER_CONFIG ile bağlanıldığında --game 
 
 Testler: `py -3 tools/test_safety.py` (oyunsuz), `gradlew harness` (oyunsuz, gerçek blok koduyla),
 `py -3 tools/ingame_safety_test.py` (`gradlew runTestClient` ile açılan ayrı test istemcisinde).
+
+## Mod 0.10.0 ve köprü 1.9.0 · Yeni araçlar
+
+- **Atılma koruması:** 256 karakteri aşan, satır sonu, kontrol karakteri ya da `§` içeren komut moddan hiç çıkmaz.
+  `command`, betiklerin `run_command` çağrıları ve modun kendi ürettiği komutlar aynı denetimden geçer.
+- **Build sağlaması:** Her build, undo ve taşıma bittiğinde dünya planla karşılaştırılır. Yanıt ya "all N blocks are
+  as planned" ya da "NOT FINISHED" ve ilk 12 farkı verir (ne planlandı, ne var). Blok türüne bakılır, state'e değil.
+- **`display`:** `{kind:"text", text:"GS 5-2", wall:[x,y,z], face:"south", height:1.2}` yazıyı o duvar bloğunun güney
+  yüzüne ortalar; `height` büyük harfin blok cinsinden boyudur, `max_width` sığdırır. `kind:"block"` ve `kind:"item"`
+  de var. Bir çağrının yarattıkları tek undo adımıdır; `remove_tag` etiketlileri siler.
+- **`move`:** `from`/`to` kutusunu `dest` ya da `offset` ile taşır (`mode:"copy"` kopyalar): bloklar, tabela, sancak,
+  kafa, kap içeriği ve display'ler. Hedef kutunun tamamı (hava dahil) değişir, önce `dry_run`. Döndürme yoktur.
+- **`views`:** Tek çağrı, tek PNG. `mode:"outside"` dört cephe + üstten + çapraz, `mode:"inside"` odanın dört üst köşesi.
+- **Kalıcı undo:** Geçmiş oyunun `config/mcpbuilder-undo/` klasöründe durur, oyun kapanınca gitmez. `undo(list=true)`
+  tarih ve yerle listeler, `undo(id=N)` tek kaydı geri alır (aynı bloklara dokunan daha yeni kayıt varsa reddeder).
+
+Testler: `py -3 tools/test_features.py` (oyunsuz), `py -3 tools/ingame_features_test.py` (ayrı test istemcisinde).
