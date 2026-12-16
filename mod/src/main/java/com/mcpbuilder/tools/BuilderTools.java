@@ -2138,7 +2138,9 @@ public final class BuilderTools {
             });
             String kill = hasCommand("minecraft:kill") ? "minecraft:kill " : "kill ";
             entry.entities().forEach(uuid -> commands.add(kill + uuid));
-            entry.moved().forEach((uuid, from) -> commands.add(teleportCommand(uuid, from[0], from[1], from[2])));
+            entry.moved().forEach((uuid, from) -> commands.add(from.length >= 4
+               ? teleportCommand(uuid, from[0], from[1], from[2], (float)from[3])
+               : teleportCommand(uuid, from[0], from[1], from[2])));
             JsonObject info = new JsonObject();
             info.addProperty("undo_of", entry.id());
             info.addProperty("restoring_blocks", restore.size());
@@ -2187,6 +2189,10 @@ public final class BuilderTools {
 
    static String teleportCommand(java.util.UUID entity, double x, double y, double z) {
       return (hasCommand("minecraft:tp") ? "minecraft:tp " : "tp ") + entity + " " + decimal(x) + " " + decimal(y) + " " + decimal(z);
+   }
+
+   static String teleportCommand(java.util.UUID entity, double x, double y, double z, float yaw) {
+      return teleportCommand(entity, x, y, z) + " " + String.format(java.util.Locale.ROOT, "%.2f 0.0", yaw);
    }
 
    private static String decimal(double value) {

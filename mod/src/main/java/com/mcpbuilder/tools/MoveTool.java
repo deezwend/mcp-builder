@@ -33,8 +33,8 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.state.BlockState;
 
 /**
- * The move_region tool: a box of blocks goes somewhere else together with its block data and display entities, as
- * one job and one undo step.
+ * The move_region tool: a box of blocks goes somewhere else (optionally mirrored, rotated or repeated) together with
+ * its block data and display entities, as one job and one undo step.
  */
 final class MoveTool {
    /** What a copied display entity takes from the original; position and identity are new. */
@@ -43,6 +43,8 @@ final class MoveTool {
       "alignment", "line_width", "shadow", "see_through", "default_background", "text_opacity", "glow_color_override",
       "width", "height", "shadow_radius", "shadow_strength"
    };
+   /** Wall-mounted displays stand 0.03 blocks outside their wall block; include them with their wall. */
+   private static final double ENTITY_MARGIN = 0.15;
 
    private MoveTool() {
    }
@@ -50,13 +52,17 @@ final class MoveTool {
    /** violations: the protected passages that putting these blocks into the world would close. */
    static void register(List<Tool> tools, UndoHistory undo, BiFunction<ClientLevel, Map<BlockPos, BlockState>, List<String>> violations) {
       tools.add(new Tool("move_region",
-         "Move or copy a box of blocks with sign text, container items and display entities. from/to is the box; dest is its "
-            + "new lowest north-west corner, or offset is [dx,dy,dz]. Everything in the destination box is replaced.",
+         "Move, copy, mirror, rotate or array-repeat a box of blocks with sign text, container items and display entities. "
+            + "from/to is the box; dest is its new lowest north-west corner, or offset is [dx,dy,dz]. Everything in the destination box is replaced.",
          Schema.object()
             .prop("from", Schema.xyz("One corner of the box."), true)
             .prop("to", Schema.xyz("Opposite corner."), true)
             .prop("dest", Schema.xyz("New position of the lowest north-west corner."), false)
             .prop("offset", Schema.xyz("Distance to move by, instead of dest."), false)
+            .prop("step", Schema.xyz("Step offset between repeated copies when dest and repeat > 1 are used."), false)
+            .prop("repeat", Schema.integer("Number of copies to place (1..32, copy mode only)."), false)
+            .prop("mirror", Schema.enumOf("Mirror axis before rotation.", "none", "x", "z", "xz"), false)
+            .prop("rotate", Schema.enumOf("Clockwise rotation around Y.", "none", "cw_90", "180", "ccw_90"), false)
             .prop("mode", Schema.enumOf("move clears the old place (default), copy leaves it.", "move", "copy"), false)
             .prop("entities", Schema.bool("Take display entities along (default true)."), false)
             .prop("dry_run", Schema.bool("Change nothing; report what would happen."), false)
@@ -68,9 +74,12 @@ final class MoveTool {
    private record DisplayAt(UUID id, int networkId, String type, double x, double y, double z, float yaw) {
    }
 
-   private record Survey(ClientLevel level, RegionMove.Plan plan, BlockPos offset, List<BlockPos> sourceContainers,
-                         List<BlockPos> destinationContainers, Map<BlockPos, String> sourceVisible, Map<BlockPos, String> oldVisible,
-                         List<BlockPos> clear, List<DisplayAt> displays, List<String> violations, int replaced) {
+   private record Survey(
+      ClientLevel level, BlockPos lo, BlockPos hi, List<BlockPos> destOrigins, RegionMove.Transform transform,
+      RegionMove.Plan plan, List<BlockPos> sourceContainers, List<BlockPos> destinationContainers,
+      Map<BlockPos, String> sourceVisible, Map<BlockPos, String> oldVisible, List<BlockPos> clear,
+      List<DisplayAt> displays, List<String> violations, int replaced
+   ) {
    }
 
    private static JsonElement run(Args args, UndoHistory undo, BiFunction<ClientLevel, Map<BlockPos, BlockState>, List<String>> violations)
@@ -91,10 +100,11 @@ final class MoveTool {
       if (args.bool("dry_run", false)) {
          JsonObject out = new JsonObject();
          out.addProperty("dry_run", true);
+         out.addProperty("copies", survey.destOrigins.size());
          out.addProperty("blocks_to_change", survey.plan.changed().size());
          out.addProperty("destination_blocks_replaced", survey.replaced);
-         out.addProperty("block_data", survey.sourceVisible.size() + survey.sourceContainers.size());
-         out.addProperty("entities", survey.displays.size());
+         out.addProperty("block_data", (survey.sourceVisible.size() + survey.sourceContainers.size()) * survey.destOrigins.size());
+         out.addProperty("entities", survey.displays.size() * survey.destOrigins.size());
          if (!survey.destinationContainers.isEmpty()) {
             notes.add(survey.destinationContainers.size() + " container(s) at the destination would be replaced (refused if they hold items)");
          }
@@ -134,11 +144,13 @@ final class MoveTool {
       Map<BlockPos, String> overwritten = guardContainers(survey.destinationContainers, allowLoss,
          "Nothing was " + verb(move));
       Map<UUID, CompoundTag> displayData = new HashMap<>();
-      if (!move) {
+      if (!move || survey.transform.oddReflection()) {
          for (DisplayAt display : survey.displays) {
             CompoundTag tag = Diagnostics.entityTag(display.networkId);
             if (tag == null) {
-               notes.add("display entities were not copied: the server would not tell what they look like");
+               if (!move) {
+                  notes.add("display entities were not copied: the server would not tell what they look like");
+               }
                break;
             }
 
@@ -171,26 +183,68 @@ final class MoveTool {
          throw new ToolException("Give either dest or offset");
       }
 
-      BlockPos offset = args.has("offset") ? args.pos("offset") : args.pos("dest").subtract(lo);
-      if (offset.equals(BlockPos.ZERO)) {
+      int repeat = args.integer("repeat", 1);
+      if (repeat < 1 || repeat > 32) {
+         throw new ToolException("repeat must be between 1 and 32");
+      }
+      if (repeat > 1 && move) {
+         throw new ToolException("repeat > 1 requires mode='copy'");
+      }
+
+      RegionMove.Transform transform = RegionMove.Transform.parse(
+         args.string("mirror", "none"), args.string("rotate", "none")
+      );
+
+      List<BlockPos> destOrigins = new ArrayList<>();
+      if (args.has("offset")) {
+         BlockPos step = args.pos("offset");
+         if (step.equals(BlockPos.ZERO) && repeat > 1) {
+            throw new ToolException("offset cannot be [0,0,0] when repeat > 1");
+         }
+         for (int i = 1; i <= repeat; i++) {
+            destOrigins.add(lo.offset(step.getX() * i, step.getY() * i, step.getZ() * i));
+         }
+      } else {
+         BlockPos baseDest = args.pos("dest");
+         if (repeat > 1 && !args.has("step")) {
+            throw new ToolException("Give 'step' [dx,dy,dz] when using 'dest' with repeat > 1");
+         }
+         BlockPos step = args.has("step") ? args.pos("step") : BlockPos.ZERO;
+         if (repeat > 1 && step.equals(BlockPos.ZERO)) {
+            throw new ToolException("step cannot be [0,0,0] when repeat > 1");
+         }
+         for (int i = 0; i < repeat; i++) {
+            destOrigins.add(baseDest.offset(step.getX() * i, step.getY() * i, step.getZ() * i));
+         }
+      }
+
+      if (destOrigins.size() == 1 && destOrigins.get(0).equals(lo) && transform.isIdentity()) {
          throw new ToolException("The destination is where the box already stands");
       }
 
       long volume = (long)(hi.getX() - lo.getX() + 1) * (hi.getY() - lo.getY() + 1) * (hi.getZ() - lo.getZ() + 1);
-      if (volume * 2 > Config.MAX_BLOCKS_PER_CALL.getAsInt()) {
-         throw new ToolException("The box has " + volume + " blocks; a move can take " + Config.MAX_BLOCKS_PER_CALL.getAsInt() / 2
-            + " at once. Split it.");
+      long totalTouched = volume * (destOrigins.size() + (move ? 1L : 0L));
+      if (totalTouched > Config.MAX_BLOCKS_PER_CALL.getAsInt()) {
+         throw new ToolException("The operation touches " + totalTouched + " blocks; maxBlocksPerCall is "
+            + Config.MAX_BLOCKS_PER_CALL.getAsInt() + ". Split it.");
       }
 
       WorldView world = WorldView.of(level);
       for (BlockPos pos : BlockPos.betweenClosed(lo, hi)) {
-         if (!world.isLoaded(pos) || !world.isLoaded(pos.offset(offset))) {
-            throw new ToolException("Nothing was " + verb(move) + ": " + (world.isLoaded(pos) ? "the destination at " + pos.offset(offset).toShortString()
-               : "the box at " + pos.toShortString()) + " is not loaded or outside the world. Stand closer to both places.");
+         if (!world.isLoaded(pos)) {
+            throw new ToolException("Nothing was " + verb(move) + ": the box at " + pos.toShortString()
+               + " is not loaded or outside the world. Stand closer to both places.");
+         }
+         for (BlockPos destOrigin : destOrigins) {
+            BlockPos targetPos = transform.mapPos(pos, lo, hi, destOrigin);
+            if (!world.isLoaded(targetPos)) {
+               throw new ToolException("Nothing was " + verb(move) + ": the destination at " + targetPos.toShortString()
+                  + " is not loaded or outside the world. Stand closer to both places.");
+            }
          }
       }
 
-      RegionMove.Plan plan = RegionMove.plan(world, lo, hi, offset, move);
+      RegionMove.Plan plan = RegionMove.plan(world, lo, hi, destOrigins, transform, move);
       List<BlockPos> sourceContainers = new ArrayList<>();
       Map<BlockPos, String> sourceVisible = new LinkedHashMap<>();
       for (BlockPos p : BlockPos.betweenClosed(lo, hi)) {
@@ -233,16 +287,18 @@ final class MoveTool {
       List<DisplayAt> displays = new ArrayList<>();
       if (args.bool("entities", true)) {
          for (Entity e : level.entitiesForRendering()) {
-            if (e instanceof Display && e.getX() >= lo.getX() && e.getX() < hi.getX() + 1 && e.getY() >= lo.getY() && e.getY() < hi.getY() + 1
-               && e.getZ() >= lo.getZ() && e.getZ() < hi.getZ() + 1) {
+            if (e instanceof Display
+               && e.getX() >= lo.getX() - ENTITY_MARGIN && e.getX() <= hi.getX() + 1 + ENTITY_MARGIN
+               && e.getY() >= lo.getY() - ENTITY_MARGIN && e.getY() <= hi.getY() + 1 + ENTITY_MARGIN
+               && e.getZ() >= lo.getZ() - ENTITY_MARGIN && e.getZ() <= hi.getZ() + 1 + ENTITY_MARGIN) {
                displays.add(new DisplayAt(e.getUUID(), e.getId(), BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString(),
                   e.getX(), e.getY(), e.getZ(), e.getYRot()));
             }
          }
       }
 
-      return new Survey(level, plan, offset, sourceContainers, destinationContainers, sourceVisible, oldVisible, clear, displays,
-         violations.apply(level, plan.changed()), replaced);
+      return new Survey(level, lo, hi, destOrigins, transform, plan, sourceContainers, destinationContainers,
+         sourceVisible, oldVisible, clear, displays, violations.apply(level, plan.changed()), replaced);
    }
 
    private static BuildQueue.Job enqueue(Survey survey, UndoHistory undo, boolean move, Map<BlockPos, String> contents,
@@ -264,46 +320,77 @@ final class MoveTool {
 
       JsonArray skipped = new JsonArray();
       Map<BlockPos, String> placedData = new HashMap<>();
-      arriving.forEach((from, snbt) -> {
-         BlockPos to = from.offset(survey.offset);
-         try {
-            BlockData.Commands data = BlockData.commands(to, TagParser.parseCompoundFully(snbt));
-            commands.addAll(data.commands());
-            data.skipped().forEach(skipped::add);
-         } catch (CommandSyntaxException e) {
-            skipped.add(to.toShortString() + ": " + e.getMessage());
-         }
+      for (BlockPos destOrigin : survey.destOrigins) {
+         arriving.forEach((from, snbt) -> {
+            BlockPos to = survey.transform.mapPos(from, survey.lo, survey.hi, destOrigin);
+            try {
+               BlockData.Commands data = BlockData.commands(to, TagParser.parseCompoundFully(snbt));
+               commands.addAll(data.commands());
+               data.skipped().forEach(skipped::add);
+            } catch (CommandSyntaxException e) {
+               skipped.add(to.toShortString() + ": " + e.getMessage());
+            }
 
-         if (contents.containsKey(from)) {
-            placedData.put(to, snbt);
-         }
-      });
+            if (contents.containsKey(from)) {
+               placedData.put(to, snbt);
+            }
+         });
+      }
 
       List<UUID> created = new ArrayList<>();
       Map<UUID, double[]> moved = new LinkedHashMap<>();
-      BlockPos o = survey.offset;
       for (DisplayAt display : survey.displays) {
          if (move) {
-            commands.add(teleportCommand(display.id, display.x + o.getX(), display.y + o.getY(), display.z + o.getZ()));
-            moved.put(display.id, new double[]{display.x, display.y, display.z});
-         } else if (displayData.containsKey(display.id)) {
-            UUID id = UUID.randomUUID();
-            created.add(id);
-            commands.add(Displays.summon(id, display.type, display.x + o.getX(), display.y + o.getY(), display.z + o.getZ(), display.yaw, null));
-            CompoundTag original = displayData.get(display.id);
-            for (String key : DISPLAY_KEYS) {
-               if (!original.contains(key)) {
-                  continue;
+            BlockPos destOrigin = survey.destOrigins.get(0);
+            double[] mapped = survey.transform.mapEntity(
+               display.x, display.y, display.z, display.yaw, survey.lo, survey.hi, destOrigin
+            );
+            if (survey.transform.isIdentity()) {
+               commands.add(teleportCommand(display.id, mapped[0], mapped[1], mapped[2]));
+               moved.put(display.id, new double[]{display.x, display.y, display.z});
+            } else {
+               commands.add(teleportCommand(display.id, mapped[0], mapped[1], mapped[2], (float)mapped[3]));
+               moved.put(display.id, new double[]{display.x, display.y, display.z, display.yaw});
+               if (survey.transform.oddReflection() && display.type.endsWith("block_display") && displayData.containsKey(display.id)) {
+                  CompoundTag orig = displayData.get(display.id);
+                  if (orig.get("transformation") instanceof CompoundTag tf) {
+                     CompoundTag one = new CompoundTag();
+                     one.put("transformation", RegionMove.Transform.reflectLocalX(tf));
+                     String cmd = "data merge entity " + display.id + " " + one;
+                     if (cmd.length() <= BlockData.MAX_COMMAND_LENGTH) {
+                        commands.add(cmd);
+                     }
+                  }
                }
+            }
+         } else if (displayData.containsKey(display.id)) {
+            CompoundTag original = displayData.get(display.id);
+            for (BlockPos destOrigin : survey.destOrigins) {
+               double[] mapped = survey.transform.mapEntity(
+                  display.x, display.y, display.z, display.yaw, survey.lo, survey.hi, destOrigin
+               );
+               UUID id = UUID.randomUUID();
+               created.add(id);
+               commands.add(Displays.summon(id, display.type, mapped[0], mapped[1], mapped[2], (float)mapped[3], null));
+               for (String key : DISPLAY_KEYS) {
+                  if (!original.contains(key)) {
+                     continue;
+                  }
 
-               CompoundTag one = new CompoundTag();
-               one.put(key, original.get(key).copy());
-               String command = "data merge entity " + id + " " + one;
-               if (command.length() <= BlockData.MAX_COMMAND_LENGTH) {
-                  commands.add(command);
-               } else {
-                  skipped.add(display.type + " at " + Math.round(display.x) + " " + Math.round(display.y) + " " + Math.round(display.z)
-                     + ": '" + key + "' is too long for one command");
+                  CompoundTag one = new CompoundTag();
+                  if ("transformation".equals(key) && survey.transform.oddReflection()
+                     && display.type.endsWith("block_display") && original.get(key) instanceof CompoundTag tf) {
+                     one.put(key, RegionMove.Transform.reflectLocalX(tf));
+                  } else {
+                     one.put(key, original.get(key).copy());
+                  }
+                  String command = "data merge entity " + id + " " + one;
+                  if (command.length() <= BlockData.MAX_COMMAND_LENGTH) {
+                     commands.add(command);
+                  } else {
+                     skipped.add(display.type + " at " + Math.round(display.x) + " " + Math.round(display.y) + " " + Math.round(display.z)
+                        + ": '" + key + "' is too long for one command");
+                  }
                }
             }
          }
@@ -319,10 +406,15 @@ final class MoveTool {
          });
       }
 
+      BlockPos firstDelta = survey.destOrigins.get(0).subtract(survey.lo);
+      String label = (move ? "move" : (survey.destOrigins.size() > 1 ? "array x" + survey.destOrigins.size() : "copy"))
+         + " by " + firstDelta.getX() + " " + firstDelta.getY() + " " + firstDelta.getZ();
+
       JsonObject info = new JsonObject();
       info.addProperty("world", worldKey(level));
+      info.addProperty("copies", survey.destOrigins.size());
       info.addProperty("blocks_to_change", survey.plan.changed().size());
-      info.addProperty("block_data", arriving.size());
+      info.addProperty("block_data", arriving.size() * survey.destOrigins.size());
       info.addProperty("entities", move ? moved.size() : created.size());
       info.addProperty("destination_blocks_replaced", survey.replaced);
       if (!skipped.isEmpty()) {
@@ -333,7 +425,7 @@ final class MoveTool {
          info.add("notes", strings(notes));
       }
 
-      int undoId = undo.push((move ? "move" : "copy") + " by " + o.getX() + " " + o.getY() + " " + o.getZ(), worldKey(level),
+      int undoId = undo.push(label, worldKey(level),
          survey.plan.previous(), survey.plan.changed(), data, placedData, created, moved);
       if (undoId >= 0) {
          info.addProperty("undo_id", undoId);

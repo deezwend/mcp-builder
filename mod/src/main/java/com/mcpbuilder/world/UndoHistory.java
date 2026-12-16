@@ -359,7 +359,11 @@ public final class UndoHistory {
       Map<UUID, double[]> moved = new LinkedHashMap<>();
       o.getAsJsonObject("moved").entrySet().forEach(e -> {
          JsonArray at = e.getValue().getAsJsonArray();
-         moved.put(UUID.fromString(e.getKey()), new double[]{at.get(0).getAsDouble(), at.get(1).getAsDouble(), at.get(2).getAsDouble()});
+         double[] vals = new double[at.size()];
+         for (int j = 0; j < at.size(); j++) {
+            vals[j] = at.get(j).getAsDouble();
+         }
+         moved.put(UUID.fromString(e.getKey()), vals);
       });
       return new UndoHistory.Entry(o.get("id").getAsInt(), o.get("label").getAsString(), o.get("world").getAsString(),
          states(o.getAsJsonArray("previous"), palette), states(o.getAsJsonArray("placed"), palette),

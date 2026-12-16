@@ -284,6 +284,74 @@ def interior(grid, entities=(), options=None):
             flag("chair_no_nearby_standing_space", seat)
     for room in rooms:
         room["findings"] = dict(by_room[room["id"]])
+
+    # Proactive, non-failing enrichment hints for signage and micro-props (Dengeli density).
+    display_pts = [
+        tuple(e.get("pos") or e.get("block_pos"))
+        for e in entities
+        if str(e.get("type", "")).endswith("_display") and (e.get("pos") or e.get("block_pos"))
+    ]
+
+    def has_display_near(pt, radius=1.6):
+        return any(
+            abs(d[0] - pt[0]) <= radius and abs(d[1] - pt[1]) <= radius and abs(d[2] - pt[2]) <= radius
+            for d in display_pts
+        )
+
+    chair_arms = {add(c["seat"], d) for c in seats for d in H}
+    opportunities = []
+    dir_names = list(DIR.items())[:4]
+
+    for door_p in entrances[:4]:
+        fascia = add(door_p, UP, 2)
+        if fascia in ids and not get(fascia).endswith(("_door", "glass", "glass_pane")) and not has_display_near(fascia, 2.5):
+            out_face = next(
+                (fname for fname, vec in dir_names if add(door_p, vec) not in room_map and clear(grid.get(add(door_p, vec)))),
+                None,
+            )
+            if out_face:
+                opportunities.append({
+                    "tool": "signage", "kind": "shop_sign",
+                    "wall": list(fascia), "face": out_face,
+                    "why": "exterior entrance fascia has no sign or title",
+                })
+
+    seen_tables = set()
+    for chair in seats:
+        tbl = add(chair["seat"], DIR[chair["faces"]])
+        if tbl not in seen_tables and get(tbl) == "scaffolding" and empty(grid.get(add(tbl, UP), "")) and not has_display_near(add(tbl, UP), 0.9):
+            seen_tables.add(tbl)
+            if len([o for o in opportunities if o.get("kind") == "table_setting"]) < 6:
+                opportunities.append({
+                    "tool": "prop", "kind": "table_setting",
+                    "at": list(tbl), "face": design.OPPOSITE[chair["faces"]],
+                    "why": "seated table surface is bare (suitable for table_setting or desk_setup)",
+                })
+
+    bare_counters = []
+    for p, n in ids.items():
+        if p in chair_arms or not empty(grid.get(add(p, UP), "")) or has_display_near(add(p, UP), 1.0):
+            continue
+        is_shelf = n.endswith("_shelf")
+        is_counter = (n in ("barrel", "bookshelf") or (n.endswith("_slab") and props(p).get("type") == "top"))
+        if (is_shelf or is_counter) and any(add(p, v) in room_map for v in H):
+            bare_counters.append(p)
+
+    for run in sorted(components(bare_counters, H), key=lambda g: (-len(g), min(g))):
+        if len(run) < 2:
+            continue
+        lo_p, hi_p = min(run), max(run)
+        if lo_p[0] != hi_p[0] and lo_p[2] != hi_p[2]:
+            continue  # only straight counter/shelf spans
+        in_face = next((fname for fname, vec in dir_names if any(add(c, vec) in room_map for c in run)), "south")
+        opportunities.append({
+            "tool": "prop", "kind": "shelf_goods",
+            "from": list(lo_p), "to": list(hi_p), "face": in_face,
+            "why": f"bare {len(run)}-block shelf/counter span",
+        })
+        if len([o for o in opportunities if o.get("kind") == "shelf_goods"]) >= 5:
+            break
+
     level_counts = Counter()
     for room in rooms:
         level_counts[room["feet_y"]] += room["free_cells"]
@@ -295,6 +363,7 @@ def interior(grid, entities=(), options=None):
                 stairs=summary(steps), disconnected_parts=summary([bounds(g) for g in segments[1:]]),
                 one_wide=summary(narrow), low_headroom=summary(low), chest_lid_risk=summary(covered),
                 enclosed_fixtures=summary(clutter), blocked_landings=summary(stairs_blocked),
+                enrichment_opportunities=summary(opportunities, 16),
                 issues=summary(issues, 80), issue_counts=dict(counts), critical=critical,
                 scope="Estimated horizontal floor regions. Include floor, roof and exterior margin. Confirm routes with walk.")
 

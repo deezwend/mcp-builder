@@ -126,11 +126,38 @@ final class DisplayTool {
       if ("done".equals(result.has("state") ? result.get("state").getAsString() : null)) {
          JsonArray missing = notSeen(planned);
          if (!missing.isEmpty()) {
+            List<String> repairs = airFallbackCommands(planned);
+            if (!repairs.isEmpty()) {
+               waitFor(onClient(() -> BuildQueue.enqueue("display block_state fallback", repairs, new JsonObject())), 45);
+               missing = notSeen(planned);
+            }
+         }
+         if (!missing.isEmpty()) {
             result.add("not_seen", missing);
          }
       }
 
       return result;
+   }
+
+   private static List<String> airFallbackCommands(List<Displays.Planned> planned) throws Exception {
+      return onClient(() -> {
+         Map<UUID, Entity> seen = new HashMap<>();
+         for (Entity e : level().entitiesForRendering()) {
+            seen.put(e.getUUID(), e);
+         }
+
+         List<String> repairs = new ArrayList<>();
+         for (Displays.Planned one : planned) {
+            if ("block".equals(one.kind()) && one.fallbackBlockCommand() != null) {
+               Entity e = seen.get(one.id());
+               if (e != null && Diagnostics.display(e).toString().contains("minecraft:air")) {
+                  repairs.add(one.fallbackBlockCommand());
+               }
+            }
+         }
+         return repairs;
+      });
    }
 
    private static JsonArray position(Displays.Planned one) {

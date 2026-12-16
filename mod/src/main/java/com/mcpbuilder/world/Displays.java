@@ -8,6 +8,7 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.Direction;
@@ -19,13 +20,15 @@ import net.minecraft.nbt.IntArrayTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.StringTag;
-import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.block.state.BlockState;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 
 /**
- * Turns "this text, this tall, on that wall" into summon and data commands for a display entity: the position, the
- * facing, the scale and the split into commands short enough for chat.
+ * Turns "this text, this tall, on that wall" (or an angled beam / rotated block / posed item) into summon and data
+ * commands for a display entity: the position, the facing, the scale, the quaternion rotation and the split into
+ * commands short enough for chat.
  */
 public final class Displays {
    /** A font pixel at scale 1. */
@@ -36,6 +39,11 @@ public final class Displays {
    /** How far in front of a wall face flat displays stand, so they do not flicker against it. */
    static final double CLEARANCE = 0.03;
    private static final int TEXT_CHUNK = 90;
+   private static final Set<String> ITEM_CONTEXTS = Set.of(
+      "none", "thirdperson_lefthand", "thirdperson_righthand",
+      "firstperson_lefthand", "firstperson_righthand", "head", "gui", "ground", "fixed"
+   );
+   private static final Set<String> ALIGNMENTS = Set.of("center", "left", "right");
 
    private Displays() {
    }
@@ -45,7 +53,10 @@ public final class Displays {
       int width(String line, boolean bold);
    }
 
-   public record Planned(UUID id, String kind, double x, double y, double z, double width, double height, List<String> commands) {
+   public record Planned(
+      UUID id, String kind, double x, double y, double z, double width, double height,
+      List<String> commands, String fallbackBlockCommand
+   ) {
    }
 
    public static Planned plan(JsonObject spec, String tag, UUID id, Measure measure) {
@@ -54,16 +65,29 @@ public final class Displays {
          throw new ToolException("Every display needs kind: text, block or item");
       }
 
-      Direction face = face(spec);
+      boolean isBeam = spec.has("from") || spec.has("to");
+      if (isBeam && !"block".equals(kind)) {
+         throw new ToolException("'from' and 'to' beam placement is only valid for kind='block'");
+      }
+
+      Direction face = isBeam ? null : face(spec);
       float yaw = face == null ? 0 : switch (face) {
          case WEST -> 90;
          case NORTH -> 180;
          case EAST -> -90;
          default -> 0;
       };
-      double[] anchor = anchor(spec, face);
+      double[] rot = spec.has("rotation") ? vector(spec, "rotation", null) : null;
+      Quaternionf euler = rot == null ? new Quaternionf()
+         : new Quaternionf()
+            .rotateY((float)Math.toRadians(rot[1]))
+            .rotateX((float)Math.toRadians(rot[0]))
+            .rotateZ((float)Math.toRadians(rot[2]));
+
+      double[] anchor = isBeam ? beamMidpoint(spec) : anchor(spec, face);
       CompoundTag data = new CompoundTag();
       List<String> textCommands = new ArrayList<>();
+      String fallbackBlockCommand = null;
       double width;
       double height;
       double y = anchor[1];
@@ -97,11 +121,28 @@ public final class Displays {
             // The game hangs text above its position; the caller gives the middle.
             y -= height / 2;
             textCommands = textCommands(id, content, text(spec, "color", null), bold);
-            data.put("transformation", transformation(0, 0, 0, scale, scale, scale));
+            data.put("transformation", transformation(0, 0, 0, scale, scale, scale, euler));
             data.putInt("line_width", Math.max(200, widest + 10));
             String background = text(spec, "background", null);
             if (background != null) {
                data.putInt("background", argb(background));
+            }
+
+            String alignment = text(spec, "alignment", null);
+            if (alignment != null) {
+               String norm = alignment.toLowerCase(Locale.ROOT);
+               if (!ALIGNMENTS.contains(norm)) {
+                  throw new ToolException("'alignment' must be center, left or right");
+               }
+               data.putString("alignment", norm);
+            }
+
+            if (spec.has("shadow") && !spec.get("shadow").isJsonNull()) {
+               data.putBoolean("shadow", spec.get("shadow").getAsBoolean());
+            }
+
+            if (flag(spec, "see_through")) {
+               data.putBoolean("see_through", true);
             }
          }
          case "block" -> {
@@ -110,17 +151,67 @@ public final class Displays {
                throw new ToolException("A block display needs 'block'");
             }
 
-            double[] size = size3(spec);
-            width = size[0];
-            height = size[1];
-            if (spec.has("wall")) {
-               out = size[2] / 2 - CLEARANCE;
-               y -= height / 2;
+            BlockState parsed = state(block);
+            data.put("block_state", BlockState.CODEC.encodeStart(NbtOps.INSTANCE, parsed).getOrThrow());
+            String fb = "data merge entity " + id + " {block_state:" + StringTag.valueOf(BlockStateParser.serialize(parsed)) + "}";
+            if (CommandGuard.refusal(fb) == null) {
+               fallbackBlockCommand = fb;
             }
 
-            data.put("block_state", BlockState.CODEC.encodeStart(NbtOps.INSTANCE, state(block)).getOrThrow());
-            // The model runs from 0 to 1; centre it on the position so that the facing turns it in place.
-            data.put("transformation", transformation(-size[0] / 2, 0, -size[2] / 2, size[0], size[1], size[2]));
+            if (isBeam) {
+               double[] p1 = vector(spec, "from", null);
+               double[] p2 = vector(spec, "to", null);
+               double dx = p2[0] - p1[0];
+               double dy = p2[1] - p1[1];
+               double dz = p2[2] - p1[2];
+               double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+               if (!(len >= 0.02) || len > 512) {
+                  throw new ToolException("'from' and 'to' must be between 0.02 and 512 blocks apart");
+               }
+
+               double[] section = beamSection(spec);
+               width = section[0];
+               height = len;
+               Quaternionf beamRot = new Quaternionf().rotateTo(
+                  0f, 1f, 0f, (float)(dx / len), (float)(dy / len), (float)(dz / len)
+               );
+               if (spec.has("roll")) {
+                  beamRot.rotateY((float)Math.toRadians(number(spec, "roll", 0)));
+               }
+               if (rot != null) {
+                  beamRot.mul(euler);
+               }
+
+               Vector3f pivot = new Vector3f((float)(section[0] / 2.0), (float)(len / 2.0), (float)(section[1] / 2.0));
+               beamRot.transform(pivot);
+               data.put("transformation", transformation(-pivot.x, -pivot.y, -pivot.z, section[0], len, section[1], beamRot));
+            } else {
+               double[] size = size3(spec, 1.0);
+               width = size[0];
+               height = size[1];
+               String pivotMode = text(spec, "pivot", rot != null ? "center" : "bottom");
+               if (!"bottom".equals(pivotMode) && !"center".equals(pivotMode)) {
+                  throw new ToolException("'pivot' must be bottom or center");
+               }
+
+               double pivotY;
+               if (spec.has("wall")) {
+                  out = size[2] / 2 - CLEARANCE;
+                  if (rot != null || "center".equals(text(spec, "pivot", null))) {
+                     pivotY = height / 2.0;
+                  } else {
+                     y -= height / 2;
+                     pivotY = 0.0;
+                  }
+               } else {
+                  pivotY = "center".equals(pivotMode) ? height / 2.0 : 0.0;
+               }
+
+               // The model runs from 0 to 1; keep the chosen pivot fixed on the entity position under rotation.
+               Vector3f pivot = new Vector3f((float)(size[0] / 2.0), (float)pivotY, (float)(size[2] / 2.0));
+               euler.transform(pivot);
+               data.put("transformation", transformation(-pivot.x, -pivot.y, -pivot.z, size[0], size[1], size[2], euler));
+            }
          }
          case "item" -> {
             String item = text(spec, "item", null);
@@ -133,15 +224,27 @@ public final class Displays {
                throw new ToolException("Unknown item: " + item);
             }
 
-            double size = number(spec, "size", 0.5);
-            positive(size, "size");
-            width = size;
-            height = size;
+            double[] size = size3(spec, 0.5);
+            width = size[0];
+            height = size[1];
+            if (spec.has("wall")) {
+               out = Math.min(0.06, size[2] / 4.0);
+            }
+
             CompoundTag stack = new CompoundTag();
             stack.putString("id", key.toString());
             stack.putInt("count", 1);
             data.put("item", stack);
-            data.put("transformation", transformation(0, 0, 0, size, size, size));
+            String context = text(spec, "item_display", text(spec, "transform", null));
+            if (context != null) {
+               String norm = context.toLowerCase(Locale.ROOT);
+               if (!ITEM_CONTEXTS.contains(norm)) {
+                  throw new ToolException("Unknown item_display mode '" + context + "'");
+               }
+               data.putString("item_display", norm);
+            }
+
+            data.put("transformation", transformation(0, 0, 0, size[0], size[1], size[2], euler));
          }
          default -> throw new ToolException("kind must be text, block or item, not '" + kind + "'");
       }
@@ -163,6 +266,12 @@ public final class Displays {
          light.putInt("sky", 15);
          light.putInt("block", 15);
          data.put("brightness", light);
+      } else if (spec.has("brightness") && !spec.get("brightness").isJsonNull()) {
+         int[] br = brightness2(spec);
+         CompoundTag light = new CompoundTag();
+         light.putInt("block", br[0]);
+         light.putInt("sky", br[1]);
+         data.put("brightness", light);
       }
 
       List<String> commands = new ArrayList<>();
@@ -182,7 +291,7 @@ public final class Displays {
          }
       }
 
-      return new Planned(id, kind, round(x), round(y), round(z), round(width), round(height), commands);
+      return new Planned(id, kind, round(x), round(y), round(z), round(width), round(height), commands, fallbackBlockCommand);
    }
 
    public static String summon(UUID id, String type, double x, double y, double z, float yaw, String tag) {
@@ -256,9 +365,9 @@ public final class Displays {
       return out;
    }
 
-   private static CompoundTag transformation(double tx, double ty, double tz, double sx, double sy, double sz) {
+   private static CompoundTag transformation(double tx, double ty, double tz, double sx, double sy, double sz, Quaternionf left) {
       CompoundTag t = new CompoundTag();
-      t.put("left_rotation", floats(0, 0, 0, 1));
+      t.put("left_rotation", floats(left.x, left.y, left.z, left.w));
       t.put("right_rotation", floats(0, 0, 0, 1));
       t.put("translation", floats(tx, ty, tz));
       t.put("scale", floats(sx, sy, sz));
@@ -274,9 +383,79 @@ public final class Displays {
       return list;
    }
 
+   private static double[] beamMidpoint(JsonObject spec) {
+      if (!spec.has("from") || !spec.has("to")) {
+         throw new ToolException("A beam display needs both 'from' and 'to'");
+      }
+      if (spec.has("wall") || spec.has("at")) {
+         throw new ToolException("Give 'from'+'to' instead of 'wall' or 'at', not both");
+      }
+
+      double[] p1 = vector(spec, "from", null);
+      double[] p2 = vector(spec, "to", null);
+      return new double[]{(p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0, (p1[2] + p2[2]) / 2.0};
+   }
+
+   private static double[] beamSection(JsonObject spec) {
+      if (spec.has("thickness") && !spec.get("thickness").isJsonNull()) {
+         JsonElement e = spec.get("thickness");
+         if (e.isJsonPrimitive()) {
+            double t = e.getAsDouble();
+            positive(t, "thickness");
+            return new double[]{t, t};
+         }
+         if (e.isJsonArray() && e.getAsJsonArray().size() == 2) {
+            double w = e.getAsJsonArray().get(0).getAsDouble();
+            double d = e.getAsJsonArray().get(1).getAsDouble();
+            positive(w, "thickness");
+            positive(d, "thickness");
+            return new double[]{w, d};
+         }
+         throw new ToolException("'thickness' must be a number or [width, depth]");
+      }
+      if (spec.has("size") && !spec.get("size").isJsonNull()) {
+         JsonElement e = spec.get("size");
+         if (e.isJsonPrimitive()) {
+            double t = e.getAsDouble();
+            positive(t, "size");
+            return new double[]{t, t};
+         }
+         if (e.isJsonArray() && e.getAsJsonArray().size() == 2) {
+            double w = e.getAsJsonArray().get(0).getAsDouble();
+            double d = e.getAsJsonArray().get(1).getAsDouble();
+            positive(w, "size");
+            positive(d, "size");
+            return new double[]{w, d};
+         }
+         double[] s = size3(spec, 0.25);
+         return new double[]{s[0], s[2]};
+      }
+      return new double[]{0.25, 0.25};
+   }
+
+   private static int[] brightness2(JsonObject spec) {
+      JsonElement e = spec.get("brightness");
+      if (e.isJsonPrimitive()) {
+         int v = e.getAsInt();
+         if (v < 0 || v > 15) {
+            throw new ToolException("'brightness' must be 0..15");
+         }
+         return new int[]{v, v};
+      }
+      if (e.isJsonArray() && e.getAsJsonArray().size() == 2) {
+         int b = e.getAsJsonArray().get(0).getAsInt();
+         int s = e.getAsJsonArray().get(1).getAsInt();
+         if (b < 0 || b > 15 || s < 0 || s > 15) {
+            throw new ToolException("'brightness' [block, sky] values must be 0..15");
+         }
+         return new int[]{b, s};
+      }
+      throw new ToolException("'brightness' must be 0..15 or [block, sky]");
+   }
+
    private static double[] anchor(JsonObject spec, Direction face) {
       if (spec.has("wall") == spec.has("at")) {
-         throw new ToolException("A display needs either 'wall' (with face) or 'at'");
+         throw new ToolException("A display needs either 'wall' (with face), 'at', or 'from'+'to'");
       }
 
       if (spec.has("at")) {
@@ -331,9 +510,9 @@ public final class Displays {
       return (int)(hex.length() == 6 ? parsed | 0xFF000000L : parsed);
    }
 
-   private static double[] size3(JsonObject spec) {
-      if (!spec.has("size")) {
-         return new double[]{1, 1, 1};
+   private static double[] size3(JsonObject spec, double fallback) {
+      if (!spec.has("size") || spec.get("size").isJsonNull()) {
+         return new double[]{fallback, fallback, fallback};
       }
 
       JsonElement e = spec.get("size");

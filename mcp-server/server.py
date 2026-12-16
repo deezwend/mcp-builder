@@ -39,9 +39,14 @@ import aging
 import design
 import views
 import diagnostics
+import displays_intent
+import shapes_tool
+import surface
+import circulation
+import organic
 
 SERVER_NAME = "mcpbuilder-hermes"
-SERVER_VERSION = "1.9.0"
+SERVER_VERSION = "2.0.0"
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PORT = 25590
 
@@ -73,15 +78,25 @@ Client-side measurements cannot certify server-side simulation.
 Use simulate_build for non-mutating plans. Reuse its scene_id with analyze_rooms, analyze_structure,
 check_interior, analyze_terrain, simulate_redstone or audit_build. Inspect room targets, chair backs,
 headroom, doorways and stair landings before delivery. Confirm warnings visually.
-Prefer the intent tools for tricky geometry:
-- stairs: builds complete staircases (facing, inverted-stair/solid support, railings, landing, headroom).
-- roof: builds gable, hip, pyramid, or shed roofs with overhangs, ridge slabs, gable walls, and eave trim.
-- fence: builds fences, walls, panes or bars with posts, caps, optional terrain-following, and properly oriented
-  gates. Round shapes: pass center + radius (and start_angle/end_angle for an arc); never compute a circle by hand.
-- window: builds flat, arched, pointed_arch, round, or transom windows with zero see-through slits (recessed or protruding).
-- detail: trapdoor shutters, sills, cornices, planter edges and tabletops without choosing facing/half/open.
-- display: text on a wall, scoreboards, products on a shelf. Never write summon NBT for display entities by hand.
-- move: relocate or duplicate something already built, with its chests, signs and display entities.
+Prefer the intent tools for tricky geometry, texture, symmetry, landscape and autonomous display details:
+- stairs / spiral_stairs: straight flights (`stairs`) or helical tower spirals and L/U-turn landing stairs (`spiral_stairs`).
+- roof / dome / arch / curve: pitched roofs (`roof`), 2x2x2 stair/slab-smoothed domes/onion domes/vaults/cones (`dome`),
+  single arches or multi-bay colonnade arcades (`arch`), and 3D splines/catenary cables/curved bridge decks (`curve`).
+- fence / window / detail / fixture: curves & gates (`fence`), leak-free arched windows (`window`), trapdoor trim (`detail`),
+  and multi-block error-free elements (`fixture`: double_chest, bed, floor-to-ceiling end_rod_column, hanging_light, rafli_chair, doorway, fireplace).
+- surface: shape-preserving wall/roof texturing (`mode=mix`), dithering colour transitions (`mode=gradient`), and moss/ruin/snow/copper weathering (`mode=weather`). Never leave large facades as flat single-block slabs when texture fits the style.
+- transform / move: mirror wings across X/Z (`transform action=mirror`), rotate 90/180/270 (`rotate`), repeat floors/bays (`linear_array`), or complete 4-way symmetric buildings (`radial_array`), carrying blocks, chest items, signs and display entities together.
+- terrain / tree / path: sculpt hills, floating islands, ponds, smoothed slopes and terraces (`terrain`), custom organic trees with persistent leaves (`tree`), and terrain-following curved paths, roads, boardwalks or railways (`path`).
+- illuminate: room-aware invisible `minecraft:light[level=15]` grid inside enclosed rooms.
+- AUTONOMOUS DISPLAY PASS (`signage`, `prop`, `display` — balanced / Dengeli density, WITHOUT waiting for the user to ask!):
+  Whenever you build a shop, cafe, restaurant, office, stadium, workshop, street facade, vehicle, or furnished interior,
+  proactively add balanced micro-details where 1x1x1 blocks are too coarse:
+  * `signage`: put a 3D framed `shop_sign` or `hanging_sign` (with optional `icon` item emblem) on commercial/named facades,
+    `menu_board` behind counters, `scoreboard` in arenas, or `plaque` on doors/monuments.
+  * `prop`: use `angled_beam` for diagonal roof trusses/struts, `awning` over shop windows, `wheel` on vehicles, and
+    `shelf_goods`, `table_setting`, `wall_rack`, or `desk_setup` on bare shelves, counters and seated tables.
+  * Check `check_interior` / `audit_build` `enrichment_opportunities` before delivery and fulfil relevant hints while keeping
+    entity counts balanced and FPS-friendly. Never write raw summon NBT by hand.
 - views: look at a finished build from all sides, or at a room from its four corners, in one call.
 
 A finished build is compared with the world (mod 0.10.0): "NOT FINISHED: n blocks are not as planned" means the
@@ -1749,10 +1764,10 @@ def t_move(args):
     payload = {"from": pos_arg(args, "from"), "to": pos_arg(args, "to")}
     if (args.get("dest") is None) == (args.get("offset") is None):
         raise ToolInput("Give either 'dest' (new lowest north-west corner) or 'offset' ([dx, dy, dz]).")
-    for key in ("dest", "offset"):
+    for key in ("dest", "offset", "step"):
         if args.get(key) is not None:
             payload[key] = pos_arg(args, key)
-    for key in ("mode", "dry_run", "entities", "allow_container_loss"):
+    for key in ("mode", "dry_run", "entities", "allow_container_loss", "mirror", "rotate", "repeat"):
         if args.get(key) is not None:
             payload[key] = args[key]
     res = mod_tool("move_region", payload, timeout=170)
@@ -2735,6 +2750,18 @@ TOOLS += [
                 "face": {"type": "string", "enum": ["north", "south", "east", "west"],
                          "description": "The side it is read from."},
                 "at": {**_NUMBERS, "description": "Exact position instead of wall."},
+                "from": {**_NUMBERS, "description": "block beam start [x,y,z] (use with 'to' for angled beams/struts)."},
+                "to": {**_NUMBERS, "description": "block beam end [x,y,z] (aligns & scales block automatically)."},
+                "thickness": {"description": "block beam cross-section: number or [width, depth] (default 0.25)."},
+                "roll": {"type": "number", "description": "block beam twist angle in degrees around its axis."},
+                "rotation": {**_NUMBERS, "description": "3D [pitch, yaw, roll] in degrees for tilted blocks/flat items."},
+                "pivot": {"type": "string", "enum": ["bottom", "center"], "description": "block rotation pivot."},
+                "item_display": {"type": "string", "enum": ["fixed", "ground", "gui", "head", "none", "thirdperson_righthand"],
+                                 "description": "item: rendering transform mode (e.g. 'fixed' for flat plates/wall racks)."},
+                "alignment": {"type": "string", "enum": ["center", "left", "right"], "description": "text alignment."},
+                "shadow": {"type": "boolean", "description": "text drop shadow."},
+                "see_through": {"type": "boolean", "description": "text visible through blocks."},
+                "brightness": {"description": "0..15 or [block, sky] light override (prevents dark embedded beams)."},
                 "offset": {**_NUMBERS, "description": "Fine shift [right, up, out] in blocks, as seen by the reader."},
                 "height": {"type": "number", "description": "text: height of a capital letter in blocks (default 0.5)."},
                 "max_width": {"type": "number", "description": "text: shrink until the longest line fits this many blocks."},
@@ -2757,7 +2784,10 @@ TOOLS += [
                        "offset = [dx,dy,dz]. mode=move clears the old place, mode=copy leaves it. Everything inside the "
                        "destination box is replaced, air included, so dry_run first. One undo brings it all back.",
         "inputSchema": _schema({
-            "from": XYZ, "to": XYZ, "dest": XYZ, "offset": XYZ,
+            "from": XYZ, "to": XYZ, "dest": XYZ, "offset": XYZ, "step": XYZ,
+            "repeat": {"type": "integer", "minimum": 1, "maximum": 32},
+            "mirror": {"type": "string", "enum": ["none", "x", "z", "xz"], "default": "none"},
+            "rotate": {"type": "string", "enum": ["none", "cw_90", "180", "ccw_90"], "default": "none"},
             "mode": {"type": "string", "enum": ["move", "copy"], "default": "move"},
             "entities": {"type": "boolean", "default": True, "description": "Take display entities along."},
             "dry_run": {"type": "boolean", "default": False},
@@ -2766,6 +2796,365 @@ TOOLS += [
             "wait_seconds": {"type": "integer", "default": 60, "maximum": 75},
         }, ["from", "to"]),
         "handler": t_move,
+    },
+]
+
+_COMMON_BUILD_SUBSET = {
+    "origin": XYZ, "rotation": ROT,
+    "replace_filter": {"type": "array", "items": {"type": "string"}},
+    "auto_connect": {"type": "boolean", "default": True},
+    "auto_waterlog": {"type": "boolean", "default": True},
+    "dry_run": {"type": "boolean", "default": False},
+    "walk": BUILD_CHECK_PROPS["walk"],
+    "ignore_protected": {"type": "boolean", "default": False},
+    "strict": {"type": "boolean", "default": True},
+    "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+}
+
+TOOLS += [
+    {
+        "name": "signage",
+        "description": "Build 3D architectural signs, shop fascias, hanging street signs, cafe/shop menu boards, arena "
+                       "scoreboards, door plaques or glowing 3D titles by combining block_display frames, auto-fitted "
+                       "text_display lettering and optional item_display icons. Use proactively on named/commercial builds.",
+        "inputSchema": _schema({
+            "kind": {"type": "string", "enum": ["shop_sign", "hanging_sign", "menu_board", "scoreboard", "plaque", "neon_title"],
+                     "default": "shop_sign"},
+            "text": {"type": "string", "description": "Main title or menu body lines."},
+            "subtitle": {"type": "string", "description": "Optional secondary line below main title."},
+            "title": {"type": "string", "description": "menu_board header (default 'MENÜ')."},
+            "home": {"type": "string"}, "away": {"type": "string"}, "score": {"type": "string"},
+            "icon": {"type": "string", "description": "Optional item id emblem (e.g. minecraft:bread, minecraft:anvil)."},
+            "icon_sides": {"type": "string", "enum": ["left", "both"], "default": "left"},
+            "wall": {**XYZ, "description": "Center wall block behind the sign."},
+            "from": {**XYZ, "description": "Wall fascia start corner (alternative to wall + width/height)."},
+            "to": {**XYZ, "description": "Wall fascia end corner."},
+            "at": {**_NUMBERS, "description": "Exact [x,y,z] anchor instead of wall."},
+            "face": {"type": "string", "enum": ["north", "south", "east", "west"],
+                     "description": "Outward direction the sign faces (or projects along for hanging_sign)."},
+            "width": {"type": "number"}, "height": {"type": "number"},
+            "board_block": {"type": "string", "default": "minecraft:dark_oak_planks"},
+            "frame_block": {"type": "string", "default": "minecraft:stripped_spruce_log"},
+            "color": {"type": "string", "default": "gold"},
+            "subtitle_color": {"type": "string", "default": "white"},
+            "glow": {"type": "boolean", "default": True},
+            "tag": {"type": "string"},
+            "remove_tag": {"type": "string", "description": "Remove an existing signage group by tag."},
+            "origin": XYZ, "rotation": ROT,
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+        "handler": lambda args: displays_intent.run_signage(sys.modules[__name__], args),
+    },
+    {
+        "name": "prop",
+        "description": "Add sub-block architectural details and interior props using block_display and item_display "
+                       "where full 1x1x1 blocks are too coarse: angled_beam (diagonal roof trusses/struts between two "
+                       "points), awning (sloped striped shop awning), molding (thin relief trim or window_cross mullions), "
+                       "wheel (round vehicle wheel), shelf_goods (themed items neatly arranged on shelves/counters), "
+                       "table_setting (plate, meal/tea/study book), wall_rack (hung tools/weapons/utensils), desk_setup "
+                       "(tilted monitor, keyboard, mouse). Use proactively in balanced (Dengeli) density.",
+        "inputSchema": _schema({
+            "kind": {"type": "string", "enum": [
+                "angled_beam", "awning", "molding", "wheel",
+                "shelf_goods", "table_setting", "wall_rack", "desk_setup",
+            ]},
+            "theme": {"type": "string", "description": "shelf_goods: bakery|cafe|market|blacksmith|alchemy|library|hardware|butcher|florist|electronics; table_setting: meal|tea|study; wall_rack: tools|weapons|kitchen|fishing."},
+            "from": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+            "to": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+            "pairs": {"type": "array", "description": "angled_beam: list of [[x1,y1,z1],[x2,y2,z2]] beam pairs."},
+            "wall": XYZ,
+            "at": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+            "face": {"type": "string", "enum": ["north", "south", "east", "west"]},
+            "block": {"type": "string"},
+            "rim_block": {"type": "string"},
+            "frame_block": {"type": "string"},
+            "plate_block": {"type": "string"},
+            "stripe_blocks": {"type": "array", "items": {"type": "string"}},
+            "items": {"type": "array", "items": {"type": "string"}},
+            "item": {"type": "string"},
+            "items_per_block": {"type": "integer", "minimum": 1, "maximum": 3, "default": 2},
+            "flat": {"type": "boolean"},
+            "thickness": {"type": "number"},
+            "radius": {"type": "number"},
+            "axis": {"type": "string", "enum": ["x", "z"]},
+            "projection": {"type": "number"}, "drop": {"type": "number"},
+            "style": {"type": "string", "enum": ["strip", "window_cross"]},
+            "collar": {"type": "boolean", "default": False},
+            "collar_block": {"type": "string"},
+            "surface_offset": {"type": "number"},
+            "tag": {"type": "string"},
+            "remove_tag": {"type": "string"},
+            "origin": XYZ, "rotation": ROT,
+            "dry_run": {"type": "boolean", "default": False},
+        }),
+        "handler": lambda args: displays_intent.run_prop(sys.modules[__name__], args),
+    },
+    {
+        "name": "dome",
+        "description": "Build a 2x2x2 stair/slab-smoothed dome, onion dome, pointed dome, conical spire, barrel_vault, "
+                       "groin_vault, or half-dome apsis, with optional cylindrical drum, cardinal ribs, skylight oculus "
+                       "and apex finial.",
+        "inputSchema": _schema({
+            "style": {"type": "string", "enum": ["hemisphere", "onion", "pointed", "cone", "barrel_vault", "groin_vault", "apsis"],
+                      "default": "hemisphere"},
+            "center": {**XYZ, "description": "Base center [x, base_y, z] (use with radius)."},
+            "radius": {"type": "number", "description": "Horizontal radius in blocks (1.5..96)."},
+            "from": {**XYZ, "description": "Alternative footprint corner [x0, base_y, z0]."},
+            "to": {**XYZ, "description": "Opposite footprint/top corner."},
+            "height": {"type": "number", "description": "Vertical rise of the dome above its drum."},
+            "thickness": {"type": "number", "default": 1.35, "description": "Shell thickness in blocks (solid=true for filled)."},
+            "solid": {"type": "boolean", "default": False},
+            "drum_height": {"type": "integer", "default": 0, "minimum": 0, "maximum": 48},
+            "drum_material": {"type": "string"},
+            "material": {"type": "string", "default": "stone_brick",
+                         "description": "Family/block id or weighted mix ('stone_bricks:7,andesite:2')."},
+            "rib_material": {"type": "string", "description": "Optional contrasting material for 4 cardinal ribs."},
+            "oculus_radius": {"type": "number", "default": 0},
+            "finial": {"type": "boolean", "default": False},
+            "finial_block": {"type": "string"},
+            "axis": {"type": "string", "enum": ["x", "z"], "description": "barrel_vault axis."},
+            "facing": {"type": "string", "enum": ["north", "south", "east", "west"], "description": "apsis outward direction."},
+            "preview_only": {"type": "boolean", "default": False, "description": "Offline ASCII cross-section without game."},
+            **_COMMON_BUILD_SUBSET,
+        }),
+        "handler": lambda args: shapes_tool.run_dome(sys.modules[__name__], args),
+    },
+    {
+        "name": "arch",
+        "description": "Build a single arch or multi-bay colonnade/aqueduct arcade (round, pointed/Gothic, segmental or "
+                       "horseshoe) with piers, spandrel masonry, optional pillar_block/keystone_block, or mode='carve' to "
+                       "open an archway through an existing wall.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "style": {"type": "string", "enum": ["round", "pointed", "segmental", "horseshoe"], "default": "round"},
+            "mode": {"type": "string", "enum": ["standing", "carve"], "default": "standing"},
+            "axis": {"type": "string", "enum": ["x", "z"], "description": "Horizontal axis the arch/arcade spans along."},
+            "bays": {"type": "integer", "default": 1, "minimum": 1, "maximum": 32},
+            "pillar_width": {"type": "integer", "default": 1, "minimum": 1, "maximum": 8},
+            "spring_height": {"type": "number", "description": "Height above from.y where the arch curve begins."},
+            "material": {"type": "string", "default": "stone_brick"},
+            "pillar_block": {"type": "string"},
+            "keystone_block": {"type": "string"},
+            "protect_passage": {"type": "boolean", "default": False},
+            "preview_only": {"type": "boolean", "default": False},
+            **_COMMON_BUILD_SUBSET,
+        }, ["from", "to"]),
+        "handler": lambda args: shapes_tool.run_arch(sys.modules[__name__], args),
+    },
+    {
+        "name": "curve",
+        "description": "Sweep a 3D spline or catenary curve through 2..24 control points: profile='ribbon' builds a curved "
+                       "bridge deck/ramp (with slabs and optional railings), profile='tube' builds a 3D pipe/rib/hull beam, "
+                       "profile='line' builds a gap-free 6-connected cable/chain. With 2 points, 'sag' (>0 hanging, <0 arch) "
+                       "creates an exact parabolic catenary.",
+        "inputSchema": _schema({
+            "points": {"type": "array", "minItems": 2, "maxItems": 24, "items": XYZ},
+            "profile": {"type": "string", "enum": ["ribbon", "tube", "line"], "default": "ribbon"},
+            "sag": {"type": "number", "default": 0, "description": "Vertical sag (blocks) at midpoint for 2-point curves."},
+            "width": {"type": "number", "default": 3.0, "description": "ribbon deck width."},
+            "thickness": {"type": "number", "default": 1.0},
+            "radius": {"type": "number", "default": 1.5, "description": "tube radius."},
+            "hollow": {"type": "boolean", "default": False},
+            "material": {"type": "string", "default": "stone_brick"},
+            "railing_block": {"type": "string", "description": "Optional edge railing on ribbon decks."},
+            "preview_only": {"type": "boolean", "default": False},
+            **_COMMON_BUILD_SUBSET,
+        }, ["points"]),
+        "handler": lambda args: shapes_tool.run_curve(sys.modules[__name__], args),
+    },
+    {
+        "name": "surface",
+        "description": "Paint existing walls, towers, roofs or floors while preserving exact stair/slab/wall shapes and "
+                       "connections: mode='mix' blends a weighted palette in natural noise patches, mode='gradient' "
+                       "transitions ordered stops along y/x/z/radial with dithering, mode='weather' applies moss, ruin "
+                       "cracks, snow layers or copper oxidation.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "mode": {"type": "string", "enum": ["mix", "gradient", "weather"], "default": "mix"},
+            "palette": {"description": "Weighted mix ('stone_bricks:6,cracked_stone_bricks:2,andesite:2') or ordered gradient list."},
+            "axis": {"type": "string", "enum": ["y", "x", "z", "radial"], "default": "y"},
+            "dither": {"type": "number", "default": 0.35, "minimum": 0, "maximum": 1},
+            "preset": {"type": "string", "enum": ["moss", "ruin", "snow", "oxidize"], "default": "moss"},
+            "intensity": {"type": "number", "default": 0.35, "minimum": 0.05, "maximum": 1.0},
+            "overlays": {"type": "boolean", "default": True, "description": "weather: allow moss_carpet / snow / glow_lichen overlays."},
+            "only": {"description": "Optional block id(s) or family name(s) to restrict painting to."},
+            "scale": {"type": "number", "default": 2.6, "description": "Noise patch size in blocks."},
+            "seed": {"type": "integer", "default": 101},
+            "origin": XYZ, "rotation": ROT,
+            "replace_filter": {"type": "array", "items": {"type": "string"}},
+            "auto_connect": {"type": "boolean", "default": True},
+            "strict": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+        }, ["from", "to"]),
+        "handler": lambda args: surface.run_surface(sys.modules[__name__], args),
+    },
+    {
+        "name": "transform",
+        "description": "Mirror, rotate, linear_array or 4-way radial_array an already-built box in the world — automatically "
+                       "flipping/rotating stairs (including corner shapes), double chests, door hinges, banners, skulls, "
+                       "container items, sign text, and display entities in one undoable step.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "action": {"type": "string", "enum": ["mirror", "rotate", "linear_array", "radial_array"], "default": "mirror"},
+            "axis": {"type": "string", "enum": ["x", "z", "xz"], "description": "mirror axis."},
+            "plane": {"type": "number", "description": "mirror symmetry coordinate (computes dest automatically!)."},
+            "angle": {"type": "string", "enum": ["cw_90", "180", "ccw_90"], "description": "rotate angle."},
+            "pivot": {**_NUMBERS, "description": "Center [x,y,z] for rotate or radial_array."},
+            "count": {"type": "integer", "minimum": 1, "maximum": 32, "description": "linear_array (1..32) or radial_array (2 or 4)."},
+            "step": {**XYZ, "description": "linear_array step [dx, dy, dz] between copies."},
+            "dest": XYZ, "offset": XYZ,
+            "mode": {"type": "string", "enum": ["copy", "move"], "default": "copy"},
+            "entities": {"type": "boolean", "default": True},
+            "dry_run": {"type": "boolean", "default": False},
+            "allow_container_loss": {"type": "boolean", "default": False},
+            "wait_seconds": {"type": "integer", "default": 60, "maximum": 75},
+        }, ["from", "to"]),
+        "handler": lambda args: circulation.run_transform(sys.modules[__name__], args),
+    },
+    {
+        "name": "spiral_stairs",
+        "description": "Build walkable helical tower/minaret spiral stairs (style='spiral' around center+radius+height) or "
+                       "90° L-turn / 180° U-turn stairs with landings (style='l_turn'|'u_turn'), headroom clearance and protection.",
+        "inputSchema": _schema({
+            "style": {"type": "string", "enum": ["spiral", "l_turn", "u_turn"], "default": "spiral"},
+            "center": {**XYZ, "description": "spiral: base center column [x, base_y, z]."},
+            "radius": {"type": "integer", "default": 2, "minimum": 1, "maximum": 8, "description": "spiral outer radius."},
+            "height": {"type": "integer", "default": 6, "minimum": 2, "maximum": 64, "description": "spiral vertical rise."},
+            "handedness": {"type": "string", "enum": ["cw", "ccw"], "default": "cw"},
+            "enclosure_block": {"type": "string", "description": "Optional cylindrical/square tower shell around spiral."},
+            "start": {**XYZ, "description": "l_turn / u_turn: first step position."},
+            "direction": {"type": "string", "enum": ["north", "south", "east", "west"]},
+            "turn": {"type": "string", "enum": ["right", "left"], "default": "right"},
+            "steps_first": {"type": "integer", "default": 4, "minimum": 1, "maximum": 32},
+            "steps_second": {"type": "integer", "default": 4, "minimum": 1, "maximum": 32},
+            "width": {"type": "integer", "default": 2, "minimum": 1, "maximum": 6},
+            "well_gap": {"type": "integer", "default": 1, "minimum": 0, "maximum": 4},
+            "block": {"type": "string", "default": "minecraft:spruce_stairs"},
+            "pillar_block": {"type": "string"},
+            "support_block": {"type": "string"},
+            "railing_block": {"type": "string"},
+            "clear_headroom": {"type": "integer", "default": 3, "minimum": 3, "maximum": 6},
+            "protect": {"type": "boolean", "default": True},
+            "preview_only": {"type": "boolean", "default": False},
+            **_COMMON_BUILD_SUBSET,
+        }),
+        "handler": lambda args: circulation.run_spiral_stairs(sys.modules[__name__], args),
+    },
+    {
+        "name": "fixture",
+        "description": "Place error-free multi-block architectural and interior fixtures in one step: double_chest (correct "
+                       "left/right latching), bed (foot+head), end_rod_column (auto-measured floor-to-ceiling without gaps), "
+                       "hanging_light (lantern + unbroken iron_chain up to ceiling), rafli_chair (slab + outward shelves + "
+                       "flush 2-block door backrest), doorway (framed 1- or 2-wide door + cleared & protected approach), or fireplace.",
+        "inputSchema": _schema({
+            "kind": {"type": "string", "enum": [
+                "double_chest", "bed", "end_rod_column", "hanging_light", "rafli_chair", "doorway", "fireplace",
+            ]},
+            "at": XYZ,
+            "facing": {"type": "string", "enum": ["north", "south", "east", "west"], "default": "south"},
+            "block": {"type": "string"},
+            "frame_block": {"type": "string"},
+            "chain_block": {"type": "string", "default": "minecraft:iron_chain"},
+            "wood": {"type": "string", "default": "spruce", "description": "rafli_chair wood family."},
+            "color": {"type": "string", "default": "red", "description": "bed colour."},
+            "width": {"type": "integer", "enum": [1, 2], "default": 1, "description": "doorway width (1 or 2)."},
+            "height": {"type": "integer", "description": "end_rod_column explicit height (omit to auto-scan ceiling)."},
+            "chain_length": {"type": "integer", "description": "hanging_light explicit chain count (omit to auto-scan ceiling)."},
+            "chimney_height": {"type": "integer", "default": 5},
+            "protect": {"type": "boolean", "default": True},
+            **_COMMON_BUILD_SUBSET,
+        }, ["kind", "at"]),
+        "handler": lambda args: circulation.run_fixture(sys.modules[__name__], args),
+    },
+    {
+        "name": "illuminate",
+        "description": "Detect enclosed rooms inside [from..to] and place an invisible minecraft:light[level=15] grid ONLY "
+                       "into air cells above walkable floors so large interiors are evenly lit without lantern spam.",
+        "inputSchema": _schema({
+            "from": XYZ, "to": XYZ,
+            "spacing": {"type": "integer", "default": 3, "minimum": 2, "maximum": 8},
+            "height_above_floor": {"type": "integer", "default": 3, "minimum": 1, "maximum": 8},
+            "level": {"type": "integer", "default": 15, "minimum": 1, "maximum": 15},
+            "include_open": {"type": "boolean", "default": False, "description": "Also place lights over unroofed floors."},
+            "origin": XYZ, "rotation": ROT,
+            "dry_run": {"type": "boolean", "default": False},
+            "wait_seconds": {"type": "integer", "default": 45, "maximum": 75},
+        }, ["from", "to"]),
+        "handler": lambda args: circulation.run_illuminate(sys.modules[__name__], args),
+    },
+    {
+        "name": "terrain",
+        "description": "Sculpt organic terrain: mound (layered grass/soil/rock hill), floating_island (rolling deck + "
+                       "jagged rock stalactite underside), basin (natural shore + water/lava pond), smooth (blur jagged "
+                       "ground in from..to), or terrace (contour steps with optional retaining wall).",
+        "inputSchema": _schema({
+            "kind": {"type": "string", "enum": ["mound", "floating_island", "basin", "smooth", "terrace"], "default": "mound"},
+            "center": {**XYZ, "description": "mound/floating_island/basin center [x, y, z]."},
+            "radius": {"description": "Horizontal radius: number or [rx, rz] (2..64)."},
+            "height": {"type": "number", "description": "mound height."},
+            "depth": {"type": "number", "description": "floating_island underside depth or basin depth."},
+            "from": {**XYZ, "description": "smooth/terrace region corner."},
+            "to": {**XYZ, "description": "smooth/terrace opposite corner."},
+            "top_block": {"type": "string", "default": "minecraft:grass_block"},
+            "soil_block": {"type": "string", "default": "minecraft:dirt"},
+            "rock_mix": {"type": "string", "default": "stone:6,andesite:3,tuff:1"},
+            "bed_mix": {"type": "string", "default": "sand:4,gravel:3,clay:2"},
+            "fluid": {"type": "string", "default": "minecraft:water"},
+            "roughness": {"type": "number", "default": 0.25},
+            "passes": {"type": "integer", "default": 2, "minimum": 1, "maximum": 5},
+            "step_height": {"type": "integer", "default": 2, "minimum": 1, "maximum": 4},
+            "retaining_block": {"type": "string"},
+            "seed": {"type": "integer", "default": 77},
+            "preview_only": {"type": "boolean", "default": False},
+            **_COMMON_BUILD_SUBSET,
+        }),
+        "handler": lambda args: organic.run_terrain(sys.modules[__name__], args),
+    },
+    {
+        "name": "tree",
+        "description": "Grow a parametric custom organic tree, giant_mushroom or bush at [x,y,z] with root flares, leaning "
+                       "branches and non-decaying persistent=true leaf clouds (oak, sakura/cherry, willow, spruce, pine, "
+                       "palm, birch, giant_mushroom, bush).",
+        "inputSchema": _schema({
+            "species": {"type": "string", "enum": [
+                "oak", "sakura", "cherry", "willow", "spruce", "pine", "palm", "birch", "giant_mushroom", "bush",
+            ], "default": "oak"},
+            "at": {**XYZ, "description": "Trunk base cell on top of the ground."},
+            "height": {"type": "integer", "minimum": 2, "maximum": 36},
+            "canopy_radius": {"type": "number", "minimum": 1.2, "maximum": 14.0},
+            "trunk_block": {"type": "string"},
+            "leaf_block": {"type": "string"},
+            "lean": {"type": "number"},
+            "seed": {"type": "integer"},
+            "preview_only": {"type": "boolean", "default": False},
+            **_COMMON_BUILD_SUBSET,
+        }, ["at"]),
+        "handler": lambda args: organic.run_tree(sys.modules[__name__], args),
+    },
+    {
+        "name": "path",
+        "description": "Build a smooth curved garden_path, paved_road (with curbs), wooden_boardwalk or railway (with "
+                       "auto-clamped 1:1 slope and powered_rails on straight segments) through 2..32 waypoints, optionally "
+                       "conforming automatically to scanned live terrain height.",
+        "inputSchema": _schema({
+            "points": {"type": "array", "minItems": 2, "maxItems": 32,
+                       "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 3}},
+            "style": {"type": "string", "enum": ["garden_path", "paved_road", "wooden_boardwalk", "railway"],
+                      "default": "garden_path"},
+            "width": {"type": "number", "default": 3.0, "minimum": 1.0, "maximum": 15.0},
+            "follow_terrain": {"type": "boolean"},
+            "material": {"type": "string", "description": "Block id or weighted mix override."},
+            "curb_block": {"type": "string"},
+            "slab_block": {"type": "string"},
+            "railing_block": {"type": "string"},
+            "powered_interval": {"type": "integer", "default": 8, "minimum": 4, "maximum": 24},
+            "clear_headroom": {"type": "integer", "default": 3, "minimum": 0, "maximum": 5},
+            "seed": {"type": "integer", "default": 55},
+            "preview_only": {"type": "boolean", "default": False},
+            **_COMMON_BUILD_SUBSET,
+        }, ["points"]),
+        "handler": lambda args: organic.run_path(sys.modules[__name__], args),
     },
 ]
 

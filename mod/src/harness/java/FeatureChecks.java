@@ -25,6 +25,7 @@ final class FeatureChecks {
       storedUndo();
       displays();
       moves();
+      transformsAndBeams();
    }
 
    private static void moves() {
@@ -199,5 +200,65 @@ final class FeatureChecks {
       Harness.check("a tab does not", CommandGuard.refusal("say a\tb") != null, null);
       Harness.check("a section sign does not", CommandGuard.refusal("say \u00a7cred") != null, null);
       Harness.check("Turkish letters pass", CommandGuard.refusal("say \u015e\u00fckr\u00fc \u00e7ay \u0131") == null, null);
+   }
+
+   private static void transformsAndBeams() {
+      System.out.println("3D display transforms, angled beams and region mirror/rotate");
+      Displays.Planned beam = display(
+         "{kind:'block', block:'minecraft:stripped_spruce_log', from:[10, 64, 20], to:[13, 68, 20], thickness:0.25, brightness:[12,15]}");
+      Harness.check("beam sits at the midpoint", close(beam.x(), 11.5) && close(beam.y(), 66.0) && close(beam.z(), 20.0), beam);
+      Harness.check("beam height equals Euclidean length (3-4-5 -> 5.0)", close(beam.height(), 5.0) && close(beam.width(), 0.25), beam);
+      Harness.check("beam has a fallback string block_state command", beam.fallbackBlockCommand() != null
+         && beam.fallbackBlockCommand().contains("block_state:\"minecraft:stripped_spruce_log")
+         && CommandGuard.refusal(beam.fallbackBlockCommand()) == null, beam.fallbackBlockCommand());
+      Harness.check("beam commands all pass CommandGuard", beam.commands().stream().allMatch(c -> CommandGuard.refusal(c) == null), beam.commands());
+
+      Displays.Planned plateItem = display(
+         "{kind:'item', item:'minecraft:bread', at:[5.5, 65.02, 5.5], size:0.45, item_display:'fixed', rotation:[90, 30, 0]}");
+      Harness.check("posed item sets item_display fixed and non-zero quaternion",
+         plateItem.commands().stream().anyMatch(c -> c.contains("item_display:\"fixed\""))
+            && plateItem.commands().stream().anyMatch(c -> c.contains("left_rotation") && !c.contains("left_rotation:[0.0f,0.0f,0.0f,1.0f]")),
+         plateItem.commands());
+
+      FakeWorld world = new FakeWorld();
+      world.place(new BlockPos(0, 0, 0), FakeWorld.target("minecraft:chest[facing=north,type=left]"), false);
+      world.place(new BlockPos(1, 0, 0), FakeWorld.target("minecraft:chest[facing=north,type=right]"), false);
+      world.place(new BlockPos(0, 1, 0), FakeWorld.target("minecraft:oak_stairs[facing=east,shape=inner_left]"), false);
+
+      RegionMove.Transform mirrorX = RegionMove.Transform.parse("x", "none");
+      RegionMove.Plan mxPlan = RegionMove.plan(world, BlockPos.ZERO, new BlockPos(1, 1, 0), List.of(new BlockPos(10, 0, 0)), mirrorX, false);
+      Harness.check("mirror X swaps double chest positions and left/right types so the mirrored pair still joins",
+         mxPlan.changed().get(new BlockPos(11, 0, 0)).equals(state("minecraft:chest[facing=north,type=right]"))
+            && mxPlan.changed().get(new BlockPos(10, 0, 0)).equals(state("minecraft:chest[facing=north,type=left]")),
+         mxPlan.changed());
+      Harness.check("mirror X flips east stairs to west and swaps inner_left to inner_right",
+         mxPlan.changed().get(new BlockPos(11, 1, 0)).equals(state("minecraft:oak_stairs[facing=west,shape=inner_right]")),
+         mxPlan.changed().get(new BlockPos(11, 1, 0)));
+
+      RegionMove.Transform rotCw = RegionMove.Transform.parse("none", "cw_90");
+      FakeWorld rect = new FakeWorld();
+      rect.place(new BlockPos(0, 0, 0), FakeWorld.target("minecraft:oak_stairs[facing=north]"), false);
+      rect.place(new BlockPos(2, 0, 1), FakeWorld.target("minecraft:gold_block"), false);
+      RegionMove.Plan rotPlan = RegionMove.plan(rect, BlockPos.ZERO, new BlockPos(2, 0, 1), List.of(new BlockPos(20, 0, 20)), rotCw, false);
+      Harness.check("cw_90 turns north stairs at (0,0,0) of 3x1x2 box into east stairs at (21,0,20)",
+         rotPlan.changed().get(new BlockPos(21, 0, 20)).equals(state("minecraft:oak_stairs[facing=east]")),
+         rotPlan.changed());
+      Harness.check("cw_90 maps opposite corner (2,0,1) to (20,0,22)",
+         rotPlan.changed().get(new BlockPos(20, 0, 22)).equals(state("minecraft:gold_block")),
+         rotPlan.changed());
+
+      RegionMove.Transform mirrorZ = RegionMove.Transform.parse("z", "none");
+      double[] mappedDisplay = mirrorZ.mapEntity(10.5, 70.5, 21.03, 0f, new BlockPos(10, 70, 20), new BlockPos(10, 70, 20), new BlockPos(10, 70, 20));
+      Harness.check("mirror Z flips south wall display (z=21.03, yaw=0) onto north wall (z=19.97, yaw=180)",
+         close(mappedDisplay[0], 10.5) && close(mappedDisplay[2], 19.97) && close(Math.abs(mappedDisplay[3]), 180.0),
+         java.util.Arrays.toString(mappedDisplay));
+
+      RegionMove.Plan arrayPlan = RegionMove.plan(rect, BlockPos.ZERO, new BlockPos(2, 0, 1),
+         List.of(new BlockPos(30, 0, 0), new BlockPos(35, 0, 0), new BlockPos(40, 0, 0)), RegionMove.Transform.IDENTITY, false);
+      Harness.check("array repeat places all 3 copies in one plan",
+         arrayPlan.changed().containsKey(new BlockPos(32, 0, 1))
+            && arrayPlan.changed().containsKey(new BlockPos(37, 0, 1))
+            && arrayPlan.changed().containsKey(new BlockPos(42, 0, 1)),
+         arrayPlan.changed().size());
    }
 }
