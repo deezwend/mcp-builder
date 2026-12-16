@@ -35,11 +35,12 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
+import aging
 import design
 import diagnostics
 
 SERVER_NAME = "mcpbuilder-hermes"
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.8.0"
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PORT = 25590
 
@@ -662,9 +663,13 @@ def summarize_job(obj: dict) -> str:
     lines = [" ".join(bits)]
     for key in ("blocks_to_change", "commands", "already_correct",
                 "skipped_by_replace_filter", "skipped_unloaded_or_out_of_world",
-                "auto_added_parts", "neighbour_updates", "protected_zone", "undo_id"):
+                "auto_added_parts", "neighbour_updates", "protected_zone", "undo_id",
+                "kept_changed_blocks", "removing_entities"):
         if key in obj:
             lines.append(f"  {key}: {obj[key]}")
+    if obj.get("skipped"):
+        lines.append("  block data that could not be written:")
+        lines += [f"    - {line}" for line in obj["skipped"][:15]]
     if obj.get("errors"):
         lines.append("  errors:")
         for err in obj["errors"][:10]:
@@ -803,6 +808,9 @@ def format_dry_run(report: dict) -> str:
         lines.append(format_glazing_fixes(report))
     lines += format_thin_fixes(report)
     lines += format_checks(report)
+    if report.get("containers_replaced"):
+        lines.append("  CONTAINERS THIS WOULD REPLACE (refused if they hold items):")
+        lines += [f"    {v}" for v in report["containers_replaced"]]
     if report.get("protected_violations"):
         lines.append(f"  PROTECTED PASSAGE VIOLATIONS ({report.get('protected_violation_count')}):")
         lines += [f"    {v}" for v in report["protected_violations"]]
@@ -949,6 +957,47 @@ def load_blueprint(path: str) -> dict:
     return bp
 
 
+def _mod_has(tool: str) -> bool:
+    tools = http_rpc("tools/list", {}, timeout=15)
+    return tool in {t.get("name") for t in (tools or {}).get("tools") or []}
+
+
+def add_block_data(bp: dict, a, b) -> str:
+    """Put sign text, banner patterns, heads and container items of the scanned box into the blueprint."""
+    if not _mod_has("read_block_data"):
+        return "block data (sign text, chest contents) not saved: needs MCP Builder mod 0.9.0 or newer"
+    res = mod_tool("read_block_data", {"from": a, "to": b}, timeout=120)
+    low = [min(a[i], b[i]) for i in range(3)]
+    entries = [{"pos": [e["pos"][i] - low[i] for i in range(3)], "snbt": e["snbt"]}
+               for e in res.get("entries") or []]
+    lines = []
+    if entries:
+        bp["block_entities"] = entries
+        lines.append(f"block data saved for {len(entries)} block(s) (signs, banners, heads, pots, containers with items)")
+    unread = res.get("unreadable_containers") or []
+    if unread:
+        lines.append(f"contents of {len(unread)} container(s) could NOT be read (the server gave no NBT); "
+                     "they will be empty in a copy")
+    return "\n".join(lines)
+
+
+def write_blueprint_data(bp: dict, origin, rotation: str, world=None, args=None) -> str:
+    """Send the blueprint's block data behind the blocks. Returns text to append to the build result."""
+    entries = bp.get("block_entities")
+    if not entries:
+        return ""
+    if args and args.get("replace_filter"):
+        return ("\nblock data not written: with replace_filter some cells may still hold other blocks, and their "
+                "chests or signs would be overwritten.")
+    if not _mod_has("write_block_data"):
+        return "\nblock data (sign text, chest contents) not written: needs MCP Builder mod 0.9.0 or newer."
+    payload = {"entries": entries, "origin": origin, "rotation": rotation}
+    if world:
+        payload["expect_world"] = world
+    res = mod_tool("write_block_data", payload, timeout=130)
+    return f"\nblock data for {len(entries)} block(s):\n" + summarize_job(res)
+
+
 def blueprint_stats(bp: dict) -> tuple[int, int, int]:
     blocks = sum(1 for layer in bp["layers"] for row in layer for ch in row if ch != " ")
     sy = len(bp["layers"])
@@ -1048,8 +1097,19 @@ def _format_tile_reports(acc: dict) -> list[str]:
     return lines
 
 
-def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: int, extra_args: dict | None = None):
-    """Place a blueprint in tiles; returns (summary text, done bool)."""
+def _save_build_state(bp, origin, rotation, extra, tile: int, chunk: int, world) -> None:
+    state = {"blueprint": bp, "origin": origin, "rotation": rotation, "extra_args": extra,
+             "tile": tile, "chunk": chunk, "world": world}
+    (STATE_DIR / "last_build.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+
+def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: int, extra_args: dict | None = None,
+                start: int = 0, world: str | None = None):
+    """Place a blueprint in tiles; returns (summary text, done bool).
+
+    A tile number only means something together with the chunk size it was cut with, so both are saved for
+    resume, as is the world the build began in (mod 0.9.0+): later tiles must not go anywhere else.
+    """
     tiles = tile_blueprint(bp, max_cells)
     ox, oy, oz = origin
     deadline = time.time() + wait_seconds
@@ -1060,8 +1120,9 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
         "gap_fixes": [], "glazing_fixes": [], "door_fixes": [], "stair_fixes": [], "doorway_fixes": [], "corner_fixes": [],
         "seats": [], "incomplete_parts": [], "support_issues": [], "issue_sigs": set(),
     }
-    extra = {k: v for k, v in (extra_args or {}).items() if k not in ("origin", "rotation")}
-    for n, (dy, dz, layers) in enumerate(tiles):
+    extra = {k: v for k, v in (extra_args or {}).items() if k not in ("origin", "rotation", "expect_world")}
+    for n in range(start, len(tiles)):
+        dy, dz, layers = tiles[n]
         rdx, rdy, rdz = _rotate_offset(0, dy, dz, rotation)
         args = {
             "origin": [ox + rdx, oy + rdy, oz + rdz],
@@ -1070,8 +1131,15 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
             "rotation": rotation,
         }
         args.update(extra)
+        if world:
+            args["expect_world"] = world
         remaining = max(1, int(deadline - time.time()))
-        res = mod_tool("place_blueprint", args, timeout=130)
+        try:
+            res = mod_tool("place_blueprint", args, timeout=130)
+        except ModError as exc:
+            _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
+            raise ModError(f"{exc}\nStopped at tile {n + 1}/{len(tiles)}; the tiles before it were sent. "
+                           "Fix the cause, then build(resume=true) continues from this tile.") from exc
         if isinstance(res, dict) and res.get("state") == "running":
             st = wait_job(min(remaining, 30))
             if st.get("current") is not None:
@@ -1079,24 +1147,22 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
             elif st.get("last_finished") is not None:
                 res = st["last_finished"]
         if isinstance(res, dict):
+            world = world or res.get("world")
             total_cells += int(res.get("blocks_to_change") or 0)
             commands += int(res.get("commands") or 0)
             succeeded += int(res.get("succeeded") or 0)
             failed += int(res.get("failed") or 0)
             errors += (res.get("errors") or [])[:5]
             _merge_tile_report(acc, res)
-            if res.get("state") == "running":
-                state = {
-                    "blueprint": bp,
-                    "origin": origin,
-                    "rotation": rotation,
-                    "extra_args": extra,
-                    "tile": n,
-                    "done_cells": total_cells,
-                }
-                (STATE_DIR / "last_build.json").write_text(
-                    json.dumps(state, ensure_ascii=False), encoding="utf-8"
-                )
+            state = str(res.get("state") or "")
+            if state.startswith("cancelled"):
+                _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
+                return (
+                    f"STOPPED at tile {n + 1}/{len(tiles)}: {state}\n"
+                    "No further tiles were sent. When the cause is gone, build(resume=true) continues from this tile."
+                ), False
+            if state == "running":
+                _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
                 return (
                     f"partial: placed {n + 1}/{len(tiles)} tiles, ~{total_cells} blocks planned, "
                     f"commands sent {commands}, succeeded {succeeded}, failed {failed}\n"
@@ -1104,33 +1170,27 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
                     "to send the remaining tiles."
                 ), False
         if time.time() >= deadline and n + 1 < len(tiles):
-            (STATE_DIR / "last_build.json").write_text(
-                json.dumps(
-                    {"blueprint": bp, "origin": origin, "rotation": rotation, "extra_args": extra,
-                     "tile": n + 1, "done_cells": total_cells},
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
+            _save_build_state(bp, origin, rotation, extra, n + 1, max_cells, world)
             return (
                 f"partial: {n + 1}/{len(tiles)} tiles sent (~{total_cells} blocks, "
                 f"{commands} commands). Time budget reached; call build(resume=true) to continue."
             ), False
 
+    (STATE_DIR / "last_build.json").unlink(missing_ok=True)
     if len(tiles) > 1:
         b_from, b_to = _blueprint_world_bounds(bp, origin, rotation)
         post = real_support(b_from, b_to)
         if post:
             _merge_tile_report(acc, {"support_issues": post})
 
+    sent = len(tiles) - start
     lines = [
-        f"built {len(tiles)} tile(s), ~{total_cells} blocks planned, {commands} commands, "
-        f"succeeded={succeeded} failed={failed}"
+        (f"resumed build finished: tiles {start + 1}..{len(tiles)} of {len(tiles)}" if start
+         else f"built {len(tiles)} tile(s)")
+        + f", ~{total_cells} blocks planned, {commands} commands, succeeded={succeeded} failed={failed}"
     ]
-    if len(tiles) > 1:
-        lines.append(
-            f"undo entries created: {len(tiles)} (call undo with steps={len(tiles)} to revert this build)"
-        )
+    if sent > 1:
+        lines.append(f"undo entries created: {sent} (call undo with steps={sent} to revert them)")
     if errors:
         lines.append("errors:")
         lines += [f"  - {e}" for e in errors[:8]]
@@ -1244,6 +1304,7 @@ def t_scan(args):
     if save_as:
         name = str(args.get("name") or Path(str(save_as)).stem)
         bp = blueprint_from_scan(scan, name=name)
+        data_note = add_block_data(bp, a, b)
         path = Path(str(save_as))
         if not path.is_absolute():
             path = BLUEPRINT_DIR / (str(save_as) if str(save_as).endswith(".json") else f"{save_as}.json")
@@ -1253,6 +1314,8 @@ def t_scan(args):
             f"saved blueprint: {path} ({len(bp['palette'])} palette chars, "
             f"{len(bp['layers'])} layers, size {bp['size']})"
         )
+        if data_note:
+            out_parts.append(data_note)
         out_parts.append(summarize_scan(scan, keep))
         return "\n".join(out_parts)
 
@@ -1370,7 +1433,7 @@ def require_new_mod(feature: str) -> None:
 
 
 NEW_MOD_ARGS = ("dry_run", "walk", "ignore_protected", "strict", "max_listed", "protect", "gap_fix", "stair_fix", "glazing_fix",
-                "doorway_fix", "corner_fix")
+                "doorway_fix", "corner_fix", "allow_container_loss")
 
 
 def _build_common_args(args):
@@ -1637,51 +1700,24 @@ def t_build(args):
         if not path.is_file():
             raise ToolInput("No resumable build found.")
         state = json.loads(path.read_text(encoding="utf-8"))
+        st = wait_job(min(wait_seconds, 30))
+        if st.get("current") is not None or st.get("queued_jobs"):
+            return "the previous tile is still being sent; call job to wait for it, then build(resume=true)."
         bp = state["blueprint"]
-        origin = state["origin"]
-        rotation = state.get("rotation", "none")
-        extra = {k: v for k, v in (state.get("extra_args") or {}).items() if k not in ("origin", "rotation")}
-        tiles = tile_blueprint(bp, int(load_mod_config().get("maxBlocksPerCall") or 100000))
-        tiles = tiles[int(state.get("tile", 0)):]
-        ox, oy, oz = origin
-        deadline = time.time() + wait_seconds
-        done = 0
-        acc = {
-            "gap_fixes": [], "glazing_fixes": [], "door_fixes": [], "stair_fixes": [], "doorway_fixes": [], "corner_fixes": [],
-            "seats": [], "incomplete_parts": [], "support_issues": [], "issue_sigs": set(),
-        }
-        for dy, dz, layers in tiles:
-            rdx, rdy, rdz = _rotate_offset(0, dy, dz, rotation)
-            tile_payload = {
-                "origin": [ox + rdx, oy + rdy, oz + rdz],
-                "palette": bp["palette"],
-                "layers": layers,
-                "rotation": rotation,
-            }
-            tile_payload.update(extra)
-            res = mod_tool("place_blueprint", tile_payload, timeout=130)
-            done += 1
-            if isinstance(res, dict) and res.get("state") == "running":
-                st = wait_job(min(30, max(1, int(deadline - time.time()))))
-                if st.get("current") is not None:
-                    state["tile"] = int(state.get("tile", 0)) + done
-                    (STATE_DIR / "last_build.json").write_text(jdump(state), encoding="utf-8")
-                    return f"still running after {done} tile(s); call job then build(resume=true)."
-                if st.get("last_finished") is not None:
-                    res = st["last_finished"]
-            _merge_tile_report(acc, res)
-            if time.time() >= deadline:
-                state["tile"] = int(state.get("tile", 0)) + done
-                (STATE_DIR / "last_build.json").write_text(jdump(state), encoding="utf-8")
-                return f"sent {done} more tile(s); call build(resume=true) to continue."
-        (STATE_DIR / "last_build.json").unlink(missing_ok=True)
+        # State files from before 1.8.0 have no chunk size; they were cut with the default one.
+        chunk = int(state.get("chunk") or min(int(load_mod_config().get("maxBlocksPerCall") or 100000), 6000))
+        start = int(state.get("tile", 0))
+        total = len(tile_blueprint(bp, chunk))
+        if start >= total:
+            raise ToolInput(f"The saved build says tile {start + 1}, but the blueprint has {total}. Nothing was sent. "
+                            f"Verify the build and delete {path} if it is finished.")
+        text, done = build_tiles(bp, state["origin"], state.get("rotation", "none"), chunk, wait_seconds,
+                                 extra_args=state.get("extra_args"), start=start, world=state.get("world"))
         mark_mutation()
-        b_from, b_to = _blueprint_world_bounds(bp, origin, rotation)
-        post = real_support(b_from, b_to)
-        if post:
-            _merge_tile_report(acc, {"support_issues": post})
-        out_lines = [f"resumed build finished: {done} tile(s) sent."] + _format_tile_reports(acc)
-        return "\n".join(out_lines)
+        if done:
+            text += write_blueprint_data(bp, state["origin"], state.get("rotation", "none"), state.get("world"),
+                                         state.get("extra_args"))
+        return text
 
     bp = blueprint_from_args(args)
     origin = pos_arg(args, "origin", bp.get("origin"))
@@ -1733,12 +1769,16 @@ def t_build(args):
         res = mod_tool("place_blueprint", payload, timeout=130)
         text = finish_build(res, wait_seconds)
         mark_mutation()
+        if "cancelled" not in text.splitlines()[0]:
+            text += write_blueprint_data(bp, origin, rotation, res.get("world") if isinstance(res, dict) else None, args)
         if args.get("walk"):
             text += ("\nwalk not checked yet: the build is still running." if "still running" in text
                      else "\n" + walk_after_build({**args, "origin": origin}))
         return f"blueprint {sx}x{sy}x{sz} ({blocks} blocks)\n{text}{fix_note}{blueprint_lint_text(bp, 8)}"
     text, done = build_tiles(bp, origin, rotation, chunk_limit, wait_seconds, extra_args=common)
     mark_mutation()
+    if done:
+        text += write_blueprint_data(bp, origin, rotation, None, args)
     if args.get("walk"):
         text += "\n" + (walk_after_build({**args, "origin": origin}) if done else "walk not checked yet: finish the build, then call walk.")
     return (f"blueprint {sx}x{sy}x{sz} ({blocks} blocks, chunked at {chunk_limit})\n{text}"
@@ -1784,15 +1824,28 @@ def blueprint_from_args(args) -> dict:
 def blueprint_lint_text(bp: dict, limit: int) -> str:
     """Lint warnings for a blueprint in local coordinates, as an appendix to tool output."""
     try:
-        problems = design.lint(design.blueprint_grid(bp["palette"], bp["layers"]), assume_air=True,
-                               max_items=limit)
+        grid = design.blueprint_grid(bp["palette"], bp["layers"])
+        problems = design.lint(grid, assume_air=True, max_items=limit)
+        later = aging.text(grid, planned=True)
     except Exception as exc:  # noqa: BLE001 - lint must never break a build
         return f"\n(lint skipped: {type(exc).__name__}: {exc})"
-    if not problems:
-        return ""
-    lines = ["", f"design warnings (local blueprint coords [x, y, z]; run preview for the full picture):"]
-    lines += [f"  - {p}" for p in problems]
+    lines = []
+    if problems:
+        lines += ["", "design warnings (local blueprint coords [x, y, z]; run preview for the full picture):"]
+        lines += [f"  - {p}" for p in problems]
+    if later:
+        lines += ["", later]
     return "\n".join(lines)
+
+
+def surface_biomes(a, b) -> set:
+    """Biome ids on top of the box's columns, or nothing when the mod cannot tell."""
+    try:
+        scan = mod_tool("scan_region", {"from": a, "to": b, "include_tags": False, "include_entities": False,
+                                        "surface_biomes": True}, timeout=90)
+    except ModError:
+        return set()
+    return {row[3] for row in (scan or {}).get("surface_biomes") or []}
 
 
 def _render_view_sections(grid: dict, view: str, slice_idx: int | None, origin=(0, 0, 0),
@@ -1838,6 +1891,9 @@ def t_preview(args):
         lines += [f"  - {p}" for p in problems]
     else:
         lines.append("warnings: none found (stairs, slabs, fences, gates, doors, beds, supports, lighting checked)")
+    later = aging.text(grid, planned=True)
+    if later:
+        lines.append(later)
 
     view = str(args.get("view") or "layers").strip().lower()
     if view not in ("layers", "cross_section_x", "cross_section_z", "both"):
@@ -1954,6 +2010,10 @@ def t_check(args):
                  "PASS: structural checks (see separate lighting measurements)")
     if measured:
         lines.append(measured)
+    water = any(state.startswith("minecraft:water") for state in grid.values())
+    later = aging.text(grid, origin=tuple(origin), biomes=surface_biomes(a, b) if water else ())
+    if later:
+        lines.append(later)
 
     view = str(args.get("view") or "layers").strip().lower()
     if view not in ("layers", "cross_section_x", "cross_section_z", "both"):
@@ -2110,7 +2170,11 @@ def t_undo(args):
                 f"dimension={e.get('dimension')}"
             )
         return "\n".join(lines)
-    res = mod_tool("undo", {"steps": int_arg(args, "steps", 1, 1, 50)}, timeout=130)
+    payload = {"steps": int_arg(args, "steps", 1, 1, 50)}
+    for key in ("changed", "allow_container_loss"):
+        if args.get(key) is not None:
+            payload[key] = args[key]
+    res = mod_tool("undo", payload, timeout=130)
     mark_mutation()
     undone = (res or {}).get("undone") or []
     lines = [f"undone: {len(undone)} operation(s)"]
@@ -2134,11 +2198,18 @@ def t_command(args):
         raise ToolInput(
             f"Refusing '{head}' (administrative/destructive). Pass allow_dangerous=true if you really mean it."
         )
-    res = mod_tool("run_command", {"command": command}, timeout=30)
+    payload = {"command": command}
+    if bool_arg(args, "allow_container_loss", False):
+        payload["allow_container_loss"] = True
+    res = mod_tool("run_command", payload, timeout=60)
     mark_mutation()
     lines = [f"command: {res.get('command')}"]
     feedback = res.get("chat_feedback") or []
     lines += [f"  {line}" for line in feedback[:20]] or ["  (no chat feedback)"]
+    if res.get("undo_id") is not None:
+        lines.append(f"  undo_id: {res['undo_id']} (undo removes the summoned entity)")
+    if res.get("undo_note"):
+        lines.append(f"  note: {res['undo_note']}")
     return "\n".join(lines)
 
 
@@ -2189,7 +2260,7 @@ TOOLS = [
     },
     {
         "name": "scan",
-        "description": "Read a box of blocks. format=brief (default) gives block counts + entities, format=layers gives an exact per-y character grid with legend, format=map gives a top-down surface map, format=cross_section_x|cross_section_z renders vertical elevation slices, format=json is raw. save_blueprint writes the region to a reusable blueprint file.",
+        "description": "Read a box of blocks. format=brief (default) gives block counts + entities, format=layers gives an exact per-y character grid with legend, format=map gives a top-down surface map, format=cross_section_x|cross_section_z renders vertical elevation slices, format=json is raw. save_blueprint writes the region to a reusable blueprint file, including sign text, banner patterns, heads and (where the server allows NBT reads) chest contents.",
         "inputSchema": _schema({
             "from": XYZ, "to": XYZ,
             "format": {"type": "string", "enum": ["brief", "layers", "map", "cross_section_x", "cross_section_z", "json"], "default": "brief"},
@@ -2407,10 +2478,14 @@ TOOLS = [
     },
     {
         "name": "undo",
-        "description": "Undo the most recent build operations (block states restored; chest/sign contents are not). list=true shows the undo history.",
+        "description": "Undo the most recent build operations and summons. If somebody changed the built blocks since, nothing is undone and the blocks are listed: ask the user, then pass changed=keep or changed=overwrite. list=true shows the undo history.",
         "inputSchema": _schema({
             "steps": {"type": "integer", "default": 1, "maximum": 50},
             "list": {"type": "boolean", "default": False},
+            "changed": {"type": "string", "enum": ["refuse", "keep", "overwrite"], "default": "refuse",
+                        "description": "Blocks that are no longer what the build placed: keep them and undo the rest, or overwrite them."},
+            "allow_container_loss": {"type": "boolean", "default": False,
+                                     "description": "Undo even if it removes a container that has items in it now."},
         }),
         "handler": t_undo,
     },
@@ -2420,6 +2495,8 @@ TOOLS = [
         "inputSchema": _schema({
             "command": {"type": "string"},
             "allow_dangerous": {"type": "boolean", "default": False},
+            "allow_container_loss": {"type": "boolean", "default": False,
+                                     "description": "Send a setblock/fill even though it replaces containers with items. Only if the user says the items may go."},
         }, ["command"]),
         "handler": t_command,
     },
@@ -2518,6 +2595,8 @@ BUILD_CHECK_PROPS = {
     "glazing_fix": {"type": "string", "enum": ["auto", "off"], "default": "auto",
                     "description": "Seal arched-window holes by placing a backing glass layer when the interior side is clear and free: auto (default) or off."},
     "max_listed": {"type": "integer", "default": 300, "description": "dry_run: how many planned blocks to list."},
+    "allow_container_loss": {"type": "boolean", "default": False,
+                             "description": "Replace containers that hold items (their items are deleted). Only if the user says the items may go."},
 }
 for _tool in TOOLS:
     if _tool["name"] in ("fill", "place", "stairs", "roof", "fence", "build", "detail", "window"):

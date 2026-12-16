@@ -3,11 +3,13 @@ param(
     [Parameter(Mandatory)][string]$Mods,
     [Parameter(Mandatory)][string]$OldHash,
     [Parameter(Mandatory)][string]$NewHash,
+    [Parameter(Mandatory)][string]$OldName,
+    [Parameter(Mandatory)][string]$NewName,
     [int]$GameProcessId = 0
 )
 $ErrorActionPreference = 'Stop'
-$old = Join-Path $Mods 'mcpbuilder-0.6.1.jar'
-$new = Join-Path $Mods 'mcpbuilder-0.8.0.jar'
+$old = Join-Path $Mods $OldName
+$new = Join-Path $Mods $NewName
 $backup = "$old.disabled"
 $stage = "$new.stage"
 function Assert-InstallFiles {

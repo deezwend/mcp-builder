@@ -69,6 +69,28 @@ public final class WalkWorld implements Walker.Grid {
       return result;
    }
 
+   /** An entity a player cannot walk through (a boat, a shulker): its box becomes part of the cells it touches. */
+   public void addSolid(AABB box, String name) {
+      for (int y = (int)Math.floor(box.minY); y < box.maxY && y <= this.area.maxY(); y++) {
+         for (int z = (int)Math.floor(box.minZ); z < box.maxZ && z <= this.area.maxZ(); z++) {
+            for (int x = (int)Math.floor(box.minX); x < box.maxX && x <= this.area.maxX(); x++) {
+               if (x < this.area.minX() || y < this.area.minY() || z < this.area.minZ()) {
+                  continue;
+               }
+
+               int i = ((y - this.area.minY()) * this.sizeZ + (z - this.area.minZ())) * this.sizeX + (x - this.area.minX());
+               Walker.Cell old = this.cells[i];
+               double[][] boxes = java.util.Arrays.copyOf(old.boxes(), old.boxes().length + 1);
+               boxes[boxes.length - 1] = new double[]{
+                  Math.max(0, box.minX - x), Math.max(0, box.minY - y), Math.max(0, box.minZ - z),
+                  Math.min(1, box.maxX - x), Math.min(1, box.maxY - y), Math.min(1, box.maxZ - z)
+               };
+               this.cells[i] = new Walker.Cell(boxes, old.climbable(), old.water(), old.hazard(), old.loaded(), name);
+            }
+         }
+      }
+   }
+
    @Override
    public Walker.Cell cell(int x, int y, int z) {
       if (x < this.area.minX() || x > this.area.maxX() || z < this.area.minZ() || z > this.area.maxZ()) {
@@ -88,7 +110,10 @@ public final class WalkWorld implements Walker.Grid {
          return new double[0][];
       }
 
-      VoxelShape shape = state.getCollisionShape(reader, pos);
+      return aabbs(state.getCollisionShape(reader, pos));
+   }
+
+   private static double[][] aabbs(VoxelShape shape) {
       List<AABB> aabbs = shape.toAabbs();
       double[][] boxes = new double[aabbs.size()][];
 
@@ -115,13 +140,24 @@ public final class WalkWorld implements Walker.Grid {
          || state.is(Blocks.SWEET_BERRY_BUSH)
          || state.is(Blocks.WITHER_ROSE)
          || state.is(Blocks.POWDER_SNOW);
+      String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+      double[][] boxes;
+      if (state.getBlock() instanceof DoorBlock && opensByHand(state)) {
+         // A door on the way is opened, and then its leaf stands somewhere: across the passage if it was placed
+         // sideways. Treating it as air would call that walkable.
+         boxes = aabbs(state.setValue(DoorBlock.OPEN, true).getCollisionShape(reader, pos));
+         name += " (opened; if it stands across the way, its facing is wrong)";
+      } else {
+         boxes = boxes(state, reader, pos);
+      }
+
       return new Walker.Cell(
-         boxes(state, reader, pos),
+         boxes,
          state.is(BlockTags.CLIMBABLE),
          state.getFluidState().is(FluidTags.WATER),
          hazard,
          true,
-         BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString()
+         name
       );
    }
 }

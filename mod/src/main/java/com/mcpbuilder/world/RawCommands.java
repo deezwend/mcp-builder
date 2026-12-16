@@ -48,6 +48,44 @@ public final class RawCommands {
       return null;
    }
 
+   /**
+    * The box a raw setblock or fill writes to, as {x1, y1, z1, x2, y2, z2}, or null for other commands, relative
+    * coordinates and boxes too large to look through.
+    */
+   public static int[] blockBox(String command) {
+      String[] words = command.trim().split("\\s+");
+
+      for (int i = 0; i < words.length; i++) {
+         if (i > 0 && !words[i - 1].equals("run")) {
+            continue;
+         }
+
+         String name = words[i].startsWith("/") ? words[i].substring(1) : words[i];
+         if (name.startsWith("minecraft:")) {
+            name = name.substring("minecraft:".length());
+         }
+
+         int count = name.equals("setblock") ? 3 : name.equals("fill") ? 6 : 0;
+         if (count == 0 || i + count >= words.length) {
+            continue;
+         }
+
+         int[] box = new int[6];
+         try {
+            for (int k = 0; k < 6; k++) {
+               box[k] = Integer.parseInt(words[i + 1 + k % count]);
+            }
+         } catch (NumberFormatException relative) {
+            return null;
+         }
+
+         long volume = (Math.abs((long)box[3] - box[0]) + 1) * (Math.abs((long)box[4] - box[1]) + 1) * (Math.abs((long)box[5] - box[2]) + 1);
+         return volume <= 32768 ? box : null;
+      }
+
+      return null;
+   }
+
    private static Block block(String argument) {
       int end = argument.length();
       for (char stop : new char[]{'[', '{'}) {
