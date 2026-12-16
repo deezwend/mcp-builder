@@ -101,6 +101,15 @@ public final class SupportCheck {
                   + "Place the lower half again."));
             }
 
+            Direction through = state.getValue(DoorBlock.FACING);
+            if (sideways(reader, pos, through)) {
+               doors++;
+               out.add(issue("door", pos, state, "this door stands sideways: there is wall in front of and behind it and the "
+                  + "passage runs " + through.getClockWise().getSerializedName() + "-" + through.getCounterClockWise().getSerializedName()
+                  + ". Closed it can be walked past, open it blocks the way. Turn both halves to facing="
+                  + through.getClockWise().getSerializedName() + " or " + through.getCounterClockWise().getSerializedName() + "."));
+            }
+
             DoorHingeSide wanted = DoorRules.pairHinge(reader, pos);
             if (wanted != null && state.getValue(DoorBlock.HINGE) != wanted) {
                doors++;
@@ -163,6 +172,17 @@ public final class SupportCheck {
 
       out.addAll(floating(world, reader, solid, limit));
       return out;
+   }
+
+   /** Wall on both sides the door faces and none on the two sides it should be framed by. */
+   private static boolean sideways(AutoConnector.VirtualLevelReader reader, BlockPos pos, Direction facing) {
+      return wall(reader, pos.relative(facing)) && wall(reader, pos.relative(facing.getOpposite()))
+         && !wall(reader, pos.relative(facing.getClockWise())) && !wall(reader, pos.relative(facing.getCounterClockWise()));
+   }
+
+   private static boolean wall(AutoConnector.VirtualLevelReader reader, BlockPos pos) {
+      BlockState state = reader.getBlockState(pos);
+      return !(state.getBlock() instanceof DoorBlock) && state.isCollisionShapeFullBlock(reader, pos);
    }
 
    private static Issue gapIssue(AutoConnector.VirtualLevelReader reader, GapRules.Finding finding) {

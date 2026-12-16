@@ -86,6 +86,20 @@ public final class Diagnostics {
       }
    }
 
+   /** Server NBT of the block entity at pos, or null when the server does not answer. Not on the client thread. */
+   static synchronized CompoundTag blockEntityTag(BlockPos pos) throws Exception {
+      var result = new CompletableFuture<CompoundTag>();
+      onClient(() -> {
+         self().connection.getDebugQueryHandler().queryBlockEntityTag(pos, tag -> result.complete(tag == null ? new CompoundTag() : tag));
+         return true;
+      });
+      try {
+         return result.get(3, TimeUnit.SECONDS);
+      } catch (TimeoutException ex) {
+         return null;
+      }
+   }
+
    static JsonElement display(Entity e) {
       var data = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, e.registryAccess());
       e.saveWithoutId(data);

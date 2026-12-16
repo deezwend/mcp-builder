@@ -167,8 +167,18 @@ final class WalkChecks {
       Walker.Settings settings = new Walker.Settings();
       settings.allowJump = args.bool("allow_jump", false);
       settings.maxFall = Math.max(0, Math.min(10, args.number("max_fall", 1)));
+      WalkWorld captured = WalkWorld.capture(world, overlay, area);
+      if (world.level() != null) {
+         var box = new net.minecraft.world.phys.AABB(area.minX(), area.minY(), area.minZ(), area.maxX() + 1, area.maxY() + 1, area.maxZ() + 1);
+         for (var entity : world.level().getEntities((net.minecraft.world.entity.Entity)null, box,
+            e -> !(e instanceof net.minecraft.world.entity.player.Player) && e.canBeCollidedWith(null))) {
+            captured.addSolid(entity.getBoundingBox(),
+               net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()) + " (entity)");
+         }
+      }
+
       return new Prepared(
-         WalkWorld.capture(world, overlay, area), bounds, settings,
+         captured, bounds, settings,
          new int[]{start.getX(), start.getY(), start.getZ()}, targets, args.bool("both_ways", true)
       );
    }

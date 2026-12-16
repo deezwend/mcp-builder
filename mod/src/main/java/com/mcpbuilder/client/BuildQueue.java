@@ -111,6 +111,11 @@ public final class BuildQueue {
       Minecraft mc = Minecraft.getInstance();
       ClientPacketListener connection = mc.getConnection();
       if (mc.player != null && connection != null) {
+         // Commands run wherever the player is now. A job from another dimension or server must not go on here.
+         if (mc.level != null) {
+            cancelElsewhere(mc.level);
+         }
+
          if (current == null) {
             current = queue.poll();
             if (current == null) {
@@ -137,6 +142,29 @@ public final class BuildQueue {
             cancelAll("left the world");
          }
       }
+   }
+
+   private static void cancelElsewhere(Object level) {
+      if (current != null && current.level != level) {
+         current.done.complete(current.status(elsewhere(current)));
+         last = current;
+         current = null;
+      }
+
+      Iterator<BuildQueue.Job> it = queue.iterator();
+      while (it.hasNext()) {
+         BuildQueue.Job job = it.next();
+         if (job.level != level) {
+            job.done.complete(job.status(elsewhere(job)));
+            last = job;
+            it.remove();
+         }
+      }
+   }
+
+   private static String elsewhere(BuildQueue.Job job) {
+      return "cancelled: the player changed dimension or world after " + job.sent + " of " + job.commands.size()
+         + " commands; the rest was not sent, because it would have been built here instead";
    }
 
    public static void onSystemChat(System event) {
@@ -196,6 +224,8 @@ public final class BuildQueue {
       final String label;
       final List<String> commands;
       final JsonObject plan;
+      /** The client level the job was planned against. */
+      final Object level = Minecraft.getInstance().level;
       final CompletableFuture<JsonObject> done = new CompletableFuture<>();
       final long startedAt = java.lang.System.currentTimeMillis();
       int sent;

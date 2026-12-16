@@ -13,6 +13,9 @@ import com.mcpbuilder.mcp.ToolException;
 import com.mcpbuilder.walk.Passage;
 import com.mcpbuilder.walk.ProtectedAreas;
 import com.mcpbuilder.world.AutoConnector;
+import com.mcpbuilder.world.BlockData;
+import com.mcpbuilder.world.SummonCommand;
+import com.mcpbuilder.world.UndoRules;
 import com.mcpbuilder.world.Details;
 import com.mcpbuilder.world.GapRules;
 import com.mcpbuilder.world.GlazingRules;
@@ -200,6 +203,10 @@ public final class BuilderTools {
          "With dry_run: {start:[x,y,z], targets:[[x,y,z] | {name,pos}], allow_jump?, both_ways?} checked on the planned result."
       );
       JsonObject ignoreProtectedArg = Schema.bool("Build even into protected passage cells (default false).");
+      JsonObject containerLossArg = Schema.bool(
+         "Build even where this destroys the items in a chest, barrel or other container (default false). Undo gives back what could be read."
+      );
+      JsonObject expectWorldArg = Schema.string("Refuse to build unless the player is still in this world, as an earlier result's 'world' named it.");
       JsonObject gapArg = Schema.enumOf(
          "Close half block slits by making slabs double: planned (default; this build and earlier builds of this session), all (also slabs already in the world), off (the slits are intended).",
          "planned", "all", "off"
@@ -303,6 +310,8 @@ public final class BuilderTools {
                .prop("dry_run", dryRunArg, false)
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("allow_container_loss", containerLossArg, false)
+               .prop("expect_world", expectWorldArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -329,6 +338,8 @@ public final class BuilderTools {
                .prop("dry_run", dryRunArg, false)
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("allow_container_loss", containerLossArg, false)
+               .prop("expect_world", expectWorldArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -358,6 +369,8 @@ public final class BuilderTools {
                .prop("dry_run", dryRunArg, false)
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("allow_container_loss", containerLossArg, false)
+               .prop("expect_world", expectWorldArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -386,6 +399,8 @@ public final class BuilderTools {
                .prop("dry_run", dryRunArg, false)
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("allow_container_loss", containerLossArg, false)
+               .prop("expect_world", expectWorldArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -420,6 +435,8 @@ public final class BuilderTools {
                .prop("dry_run", dryRunArg, false)
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("allow_container_loss", containerLossArg, false)
+               .prop("expect_world", expectWorldArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -453,6 +470,8 @@ public final class BuilderTools {
                .prop("dry_run", dryRunArg, false)
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("allow_container_loss", containerLossArg, false)
+               .prop("expect_world", expectWorldArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -492,6 +511,8 @@ public final class BuilderTools {
                .prop("dry_run", dryRunArg, false)
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("allow_container_loss", containerLossArg, false)
+               .prop("expect_world", expectWorldArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -531,10 +552,12 @@ public final class BuilderTools {
       tools.add(
          new Tool(
             "undo",
-            "Undo the most recent build operations (block states are restored; chest/sign contents are not). With list=true only shows the history.",
+            "Undo the most recent build operations and summons. Block states come back, and so do sign text, banner patterns and heads that were overwritten. Nothing is undone when blocks were changed by somebody since the build, unless 'changed' says what to do with them. With list=true only shows the history.",
             Schema.object()
                .prop("steps", Schema.integer("How many operations to undo (default 1)."), false)
                .prop("list", Schema.bool("Only list the undo history."), false)
+               .prop("changed", Schema.enumOf("Blocks that are no longer what the build placed: refuse (default), keep them and undo the rest, or overwrite them.", "refuse", "keep", "overwrite"), false)
+               .prop("allow_container_loss", containerLossArg, false)
                .build(),
             args -> this.undo(new Args(args))
          )
@@ -558,6 +581,8 @@ public final class BuilderTools {
                .prop("dry_run", dryRunArg, false)
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("allow_container_loss", containerLossArg, false)
+               .prop("expect_world", expectWorldArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -589,6 +614,8 @@ public final class BuilderTools {
                .prop("dry_run", dryRunArg, false)
                .prop("walk", walkArg, false)
                .prop("ignore_protected", ignoreProtectedArg, false)
+               .prop("allow_container_loss", containerLossArg, false)
+               .prop("expect_world", expectWorldArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -658,14 +685,26 @@ public final class BuilderTools {
          tools.add(
             new Tool(
                "run_command",
-               "Send a command as the player (e.g. /summon armor_stand, /time set day) and return the chat feedback received within ~1.5 s. Prefer the build tools for blocks.",
-               Schema.object().prop("command", Schema.string("Command, with or without the leading slash."), true).build(),
+               "Send a command as the player (e.g. /summon armor_stand, /time set day) and return the chat feedback received within ~1.5 s. Summoned entities are recorded for undo. Prefer the build tools for blocks.",
+               Schema.object().prop("command", Schema.string("Command, with or without the leading slash."), true)
+                  .prop("allow_container_loss", containerLossArg, false).build(),
                args -> this.runCommand(new Args(args))
             )
          );
       }
 
       Diagnostics.register(tools);
+      tools.add(new Tool("read_block_data",
+         "Sign text, banner patterns, heads, decorated pots and container items in a box, as SNBT per position. Container items need permission for server NBT queries.",
+         Schema.object().prop("from", Schema.xyz("First corner (world coords)."), true)
+            .prop("to", Schema.xyz("Opposite corner (world coords)."), true).build(),
+         json -> this.readBlockData(new Args(json))));
+      tools.add(new Tool("write_block_data",
+         "Give placed blocks their sign text, patterns or items: entries of {pos, snbt}, sent as /data commands behind any running build.",
+         Schema.object().prop("entries", Schema.array("{pos:[x,y,z], snbt:\"{...}\"}", new JsonObject()), true)
+            .prop("origin", originArg, false).prop("rotation", rotationArg, false)
+            .prop("expect_world", expectWorldArg, false).build(),
+         json -> this.writeBlockData(json)));
       tools.add(new Tool("rotate_palette", "Rotate explicit state properties using Minecraft block code.",
          Schema.object().prop("rotation", rotationArg, true).prop("palette", new JsonObject(), true).build(),
          json -> onClient(() -> {
@@ -1091,14 +1130,21 @@ public final class BuilderTools {
       return o;
    }
 
-   /** What the client thread produced: either a queued job or a dry-run report awaiting its walk check. */
-   private record Planned(BuildQueue.Job job, JsonObject report, WalkChecks.Prepared walk) {
+   /**
+    * What the client thread produced: a queued job, a dry-run report awaiting its walk check, or a plan that
+    * replaces containers and waits until the server has said what is in them.
+    */
+   private record Planned(BuildQueue.Job job, JsonObject report, WalkChecks.Prepared walk, Pending pending) {
+   }
+
+   private record Pending(List<BlockPos> containers, java.util.function.Function<Map<BlockPos, String>, BuildQueue.Job> commit) {
    }
 
    private JsonElement build(JsonObject json, BuilderTools.Planner planner) throws Exception {
       Args args = new Args(json);
       Planned planned = onClient(() -> {
          ClientLevel level = level();
+         requireWorld(args, level);
          boolean dryRun = args.bool("dry_run", false);
          if (!dryRun) {
             requireCommand("setblock");
@@ -1137,7 +1183,7 @@ public final class BuilderTools {
             opt.reserved = pos -> lookup.at(pos.getX(), pos.getY(), pos.getZ()) != null
                || lookup.at(pos.getX(), pos.getY() + 1, pos.getZ()) != null;
          }
-         opt.ownedByUs = pos -> this.undo.placed(level.dimension(), pos);
+         opt.ownedByUs = pos -> this.undo.placed(worldKey(level), pos);
          WorldView world = WorldView.of(level);
          CommandPlanner.Plan plan = CommandPlanner.plan(world, targets, opt);
          if (!dryRun && plan.commands().stream().anyMatch(c -> c.startsWith("fill"))) {
@@ -1146,12 +1192,25 @@ public final class BuilderTools {
 
          JsonObject info = plan.toJson();
          info.addProperty("strict", opt.strict);
+         info.addProperty("world", worldKey(level));
          addSupportIssues(info, world, plan, targets);
+         List<BlockPos> containers = new ArrayList<>();
+         plan.toPlace().forEach((pos, target) -> {
+            if (plan.previous().get(pos) != target.state() && holdsItems(level, pos)) {
+               containers.add(pos);
+            }
+         });
          List<String> violations = this.violations(level, world, plan);
          boolean ignoreProtected = args.bool("ignore_protected", false);
 
          if (dryRun) {
             info.addProperty("dry_run", true);
+            if (!containers.isEmpty()) {
+               JsonArray list = new JsonArray();
+               containers.stream().limit(30).forEach(pos -> list.add(pos.toShortString() + " " + level.getBlockState(pos).typeHolder().getRegisteredName()));
+               info.add("containers_replaced", list);
+            }
+
             if (!violations.isEmpty()) {
                JsonArray list = new JsonArray();
                violations.stream().limit(30).forEach(list::add);
@@ -1167,7 +1226,7 @@ public final class BuilderTools {
                walk = WalkChecks.prepare(args.object("walk"), this.frame(args), world, overlay);
             }
 
-            return new Planned(null, info, walk);
+            return new Planned(null, info, walk, null);
          }
 
          if (!violations.isEmpty() && !ignoreProtected) {
@@ -1178,22 +1237,51 @@ public final class BuilderTools {
             );
          }
 
-         int undoId = -1;
-         if (!plan.previous().isEmpty()) {
-            undoId = this.undo.push(extra.label, level.dimension(), plan.previous());
-            if (undoId >= 0) {
-               info.addProperty("undo_id", undoId);
+         java.util.function.Function<Map<BlockPos, String>, BuildQueue.Job> commit = contents -> {
+            if (level() != level) {
+               throw new ToolException("Nothing was built: the player changed dimension or world while the build was being prepared.");
             }
-         }
 
-         if (extra.protect != null && args.bool("protect", true)) {
-            extra.protect.undoId = undoId;
-            this.areas().add(worldKey(level), extra.protect);
-            info.addProperty("protected_zone", extra.protect.name);
-         }
+            Map<BlockPos, BlockState> placed = new HashMap<>();
+            Map<BlockPos, String> data = new HashMap<>();
+            plan.toPlace().forEach((pos, target) -> {
+               placed.put(pos, target.state());
+               if (plan.previous().get(pos) != target.state()) {
+                  String visible = visibleData(level, pos);
+                  if (visible != null) {
+                     data.put(pos, visible);
+                  }
+               }
+            });
+            data.putAll(contents);
+            int undoId = -1;
+            if (!plan.previous().isEmpty()) {
+               undoId = this.undo.push(extra.label, worldKey(level), plan.previous(), placed, data);
+               if (undoId >= 0) {
+                  info.addProperty("undo_id", undoId);
+               }
+            }
 
-         return new Planned(BuildQueue.enqueue(extra.label, plan.commands(), info), null, null);
+            if (extra.protect != null && args.bool("protect", true)) {
+               extra.protect.undoId = undoId;
+               this.areas().add(worldKey(level), extra.protect);
+               info.addProperty("protected_zone", extra.protect.name);
+            }
+
+            return BuildQueue.enqueue(extra.label, plan.commands(), info);
+         };
+         return containers.isEmpty()
+            ? new Planned(commit.apply(Map.of()), null, null, null)
+            : new Planned(null, null, null, new Pending(containers, commit));
       });
+
+      if (planned.pending() != null) {
+         Pending pending = planned.pending();
+         Map<BlockPos, String> contents = guardContainers(pending.containers(), args.bool("allow_container_loss", false),
+            "Nothing was built");
+         BuildQueue.Job job = onClient(() -> pending.commit().apply(contents));
+         return waitFor(job, BUILD_WAIT_SECONDS);
+      }
 
       if (planned.job() != null) {
          return waitFor(planned.job(), BUILD_WAIT_SECONDS);
@@ -1204,6 +1292,178 @@ public final class BuilderTools {
       }
 
       return planned.report();
+   }
+
+   private static void requireWorld(Args args, ClientLevel level) {
+      if (args.has("expect_world") && !args.string("expect_world").equals(worldKey(level))) {
+         throw new ToolException("Nothing was sent: this belongs to " + args.string("expect_world") + " but the player is now in "
+            + worldKey(level) + ". Go back there first.");
+      }
+   }
+
+   private static boolean holdsItems(ClientLevel level, BlockPos pos) {
+      if (!WorldView.loaded(level, pos) || !level.getBlockState(pos).hasBlockEntity()) {
+         return false;
+      }
+
+      net.minecraft.world.level.block.entity.BlockEntity entity = level.getBlockEntity(pos);
+      return entity != null && BlockData.holdsItems(entity);
+   }
+
+   private static String visibleData(ClientLevel level, BlockPos pos) {
+      if (!WorldView.loaded(level, pos) || !level.getBlockState(pos).hasBlockEntity()) {
+         return null;
+      }
+
+      net.minecraft.world.level.block.entity.BlockEntity entity = level.getBlockEntity(pos);
+      if (entity == null) {
+         return null;
+      }
+
+      net.minecraft.nbt.CompoundTag tag = BlockData.visibleData(entity, level.registryAccess());
+      return tag == null ? null : tag.toString();
+   }
+
+   /**
+    * A setblock over a chest deletes what is in it. Asks the server what these containers hold and refuses while
+    * any of them holds something or cannot be read. Returns their contents (SNBT) for undo. Not on the client thread.
+    */
+   private static Map<BlockPos, String> guardContainers(List<BlockPos> containers, boolean allowLoss, String refusal) throws Exception {
+      Map<BlockPos, String> contents = new HashMap<>();
+      List<String> full = new ArrayList<>();
+      List<String> unknown = new ArrayList<>();
+      int asked = 0;
+      boolean answering = true;
+
+      for (BlockPos pos : containers) {
+         net.minecraft.nbt.CompoundTag tag = null;
+         if (answering && asked < 256) {
+            asked++;
+            tag = Diagnostics.blockEntityTag(pos);
+            // No reply at all means no permission; asking again only costs three seconds each time.
+            answering = tag != null;
+         }
+
+         if (tag == null) {
+            unknown.add(pos.toShortString());
+         } else if (BlockData.hasContents(tag)) {
+            full.add(pos.toShortString());
+            contents.put(pos, BlockData.withoutPosition(tag).toString());
+         }
+      }
+
+      if (!allowLoss && !(full.isEmpty() && unknown.isEmpty())) {
+         StringBuilder message = new StringBuilder(refusal).append(": this would replace ");
+         if (!full.isEmpty()) {
+            message.append(full.size()).append(" container(s) with items in them, at ")
+               .append(String.join(" | ", full.subList(0, Math.min(10, full.size()))));
+         }
+
+         if (!unknown.isEmpty()) {
+            message.append(full.isEmpty() ? "" : " and ").append(unknown.size())
+               .append(" container(s) whose contents the server would not tell, at ")
+               .append(String.join(" | ", unknown.subList(0, Math.min(10, unknown.size()))));
+         }
+
+         message.append(".\nReplacing a container deletes its items. Build around it or empty it first. ")
+            .append("Only if the items may go: allow_container_loss=true (ask the user).");
+         throw new ToolException(message.toString());
+      }
+
+      return contents;
+   }
+
+   private JsonElement readBlockData(Args args) throws Exception {
+      BlockPos a = args.pos("from");
+      BlockPos b = args.pos("to");
+      JsonArray entries = new JsonArray();
+      List<BlockPos> containers = onClient(() -> {
+         ClientLevel level = level();
+         if ((long)(Math.abs(a.getX() - b.getX()) + 1) * (Math.abs(a.getY() - b.getY()) + 1) * (Math.abs(a.getZ() - b.getZ()) + 1)
+            > Config.MAX_SCAN_VOLUME.getAsInt()) {
+            throw new ToolException("Region is larger than maxScanVolume. Read smaller pieces.");
+         }
+
+         List<BlockPos> found = new ArrayList<>();
+         for (BlockPos pos : BlockPos.betweenClosed(a, b)) {
+            if (holdsItems(level, pos)) {
+               found.add(pos.immutable());
+            } else {
+               String visible = visibleData(level, pos);
+               if (visible != null) {
+                  entries.add(dataEntry(pos, visible));
+               }
+            }
+         }
+
+         return found;
+      });
+      JsonArray unreadable = new JsonArray();
+      boolean answering = true;
+
+      for (BlockPos pos : containers) {
+         net.minecraft.nbt.CompoundTag tag = answering ? Diagnostics.blockEntityTag(pos) : null;
+         if (tag == null) {
+            answering = false;
+            unreadable.add(Describe.pos(pos));
+         } else if (BlockData.hasContents(tag)) {
+            entries.add(dataEntry(pos, BlockData.withoutPosition(tag).toString()));
+         }
+      }
+
+      JsonObject out = new JsonObject();
+      out.add("entries", entries);
+      if (!unreadable.isEmpty()) {
+         out.add("unreadable_containers", unreadable);
+      }
+
+      return out;
+   }
+
+   private static JsonObject dataEntry(BlockPos pos, String snbt) {
+      JsonObject entry = new JsonObject();
+      entry.add("pos", Describe.pos(pos));
+      entry.addProperty("snbt", snbt);
+      return entry;
+   }
+
+   private JsonElement writeBlockData(JsonObject json) throws Exception {
+      Args args = new Args(json);
+      List<String> commands = new ArrayList<>();
+      JsonArray skipped = new JsonArray();
+      Frame frame = this.frame(args);
+      int i = 0;
+
+      for (JsonElement e : args.array("entries")) {
+         JsonObject entry = e.getAsJsonObject();
+         BlockPos pos = frame.toWorld(Args.pos(entry.get("pos"), "entries[" + i + "].pos"));
+         dataCommands(pos, entry.get("snbt").getAsString(), commands, skipped);
+         i++;
+      }
+
+      BuildQueue.Job job = onClient(() -> {
+         ClientLevel level = level();
+         requireWorld(args, level);
+         requireCommand("data");
+         JsonObject info = new JsonObject();
+         info.addProperty("world", worldKey(level));
+         if (!skipped.isEmpty()) {
+            info.add("skipped", skipped);
+         }
+
+         return BuildQueue.enqueue("block data (" + args.array("entries").size() + ")", commands, info);
+      });
+      return waitFor(job, BUILD_WAIT_SECONDS);
+   }
+
+   private static void dataCommands(BlockPos pos, String snbt, List<String> commands, JsonArray skipped) {
+      try {
+         BlockData.Commands result = BlockData.commands(pos, net.minecraft.nbt.TagParser.parseCompoundFully(snbt));
+         commands.addAll(result.commands());
+         result.skipped().forEach(skipped::add);
+      } catch (CommandSyntaxException e) {
+         throw new ToolException("Invalid block data at " + pos.toShortString() + ": " + e.getMessage());
+      }
    }
 
    /** doorway_fix and corner_fix are read but not listed in any tool: they are for scripts, not for models. */
@@ -1808,6 +2068,11 @@ public final class BuilderTools {
       return status;
    }
 
+   /** What an undo will do, worked out before anything is taken off the history. */
+   private record UndoPlan(ClientLevel level, List<UndoHistory.Entry> entries, List<Map<BlockPos, BlockState>> restore,
+                           List<BlockPos> containers) {
+   }
+
    private JsonElement undo(Args args) throws Exception {
       if (args.bool("list", false)) {
          JsonObject o = new JsonObject();
@@ -1816,26 +2081,60 @@ public final class BuilderTools {
       }
 
       int steps = Math.max(1, args.integer("steps", 1));
+      String changed = args.string("changed", "refuse");
+      if (!changed.equals("refuse") && !changed.equals("keep") && !changed.equals("overwrite")) {
+         throw new ToolException("changed must be refuse, keep or overwrite");
+      }
+
+      UndoPlan plan = onClient(() -> this.planUndo(steps, changed));
+      // Contents of containers that the undo removes are only lost with permission.
+      guardContainers(plan.containers(), args.bool("allow_container_loss", false), "Nothing was undone");
       List<BuildQueue.Job> jobs = onClient(() -> {
          ClientLevel level = level();
-         requireCommand("setblock");
+         if (level != plan.level()) {
+            throw new ToolException("Nothing was undone: the player changed dimension or world.");
+         }
+
          List<BuildQueue.Job> queued = new ArrayList<>();
 
-         for (int i = 0; i < steps; i++) {
-            UndoHistory.Entry entry = this.undo.pop();
-            if (entry == null) {
-               break;
-            }
-
-            if (!entry.dimension().equals(level.dimension())) {
-               throw new ToolException("Undo entry " + entry.id() + " belongs to " + entry.dimension().identifier() + "; go to that dimension first.");
-            }
-
+         for (int i = 0; i < plan.entries().size(); i++) {
+            UndoHistory.Entry entry = plan.entries().get(i);
+            Map<BlockPos, BlockState> restore = plan.restore().get(i);
+            List<String> commands = new ArrayList<>(CommandPlanner.restoreCommands(restore, strictSupported()));
+            JsonArray skipped = new JsonArray();
+            entry.data().forEach((pos, snbt) -> {
+               if (restore.containsKey(pos)) {
+                  dataCommands(pos, snbt, commands, skipped);
+               }
+            });
+            String kill = hasCommand("minecraft:kill") ? "minecraft:kill " : "kill ";
+            entry.entities().forEach(id -> commands.add(kill + id));
             JsonObject info = new JsonObject();
             info.addProperty("undo_of", entry.id());
-            info.addProperty("restoring_blocks", entry.previous().size());
-            this.areas().removeByUndo(worldKey(level), entry.id());
-            queued.add(BuildQueue.enqueue("undo " + entry.label(), CommandPlanner.restoreCommands(entry.previous(), strictSupported()), info));
+            info.addProperty("restoring_blocks", restore.size());
+            if (restore.size() < entry.previous().size()) {
+               info.addProperty("kept_changed_blocks", entry.previous().size() - restore.size());
+            }
+
+            if (!entry.entities().isEmpty()) {
+               info.addProperty("removing_entities", entry.entities().size());
+            }
+
+            if (!skipped.isEmpty()) {
+               info.add("skipped", skipped);
+            }
+
+            this.undo.remove(entry);
+            BuildQueue.Job job = BuildQueue.enqueue("undo " + entry.label(), commands, info);
+            // An undo that was cut short has to stay possible.
+            job.done().thenAccept(status -> {
+               if (status.get("state").getAsString().startsWith("cancelled")) {
+                  this.undo.restore(entry);
+               } else {
+                  this.areas().removeByUndo(entry.world(), entry.id());
+               }
+            });
+            queued.add(job);
          }
 
          return queued;
@@ -1852,6 +2151,63 @@ public final class BuilderTools {
       return o;
    }
 
+   private UndoPlan planUndo(int steps, String changed) {
+      ClientLevel level = level();
+      requireCommand("setblock");
+      List<UndoHistory.Entry> entries = this.undo.peek(steps);
+      String here = worldKey(level);
+
+      for (UndoHistory.Entry entry : entries) {
+         if (!entry.world().equals(here)) {
+            throw new ToolException("Nothing was undone: undo entry " + entry.id() + " (" + entry.label() + ") belongs to "
+               + entry.world() + " and the player is in " + here + ". Go there first; the history is unchanged.");
+         }
+      }
+
+      WorldView world = WorldView.of(level);
+      // Older entries are judged against the world as the newer ones will have left it.
+      Map<BlockPos, BlockState> after = new HashMap<>();
+      List<Map<BlockPos, BlockState>> restore = new ArrayList<>();
+      List<String> conflicts = new ArrayList<>();
+      java.util.Set<BlockPos> containers = new java.util.LinkedHashSet<>();
+
+      for (UndoHistory.Entry entry : entries) {
+         Map<BlockPos, BlockState> cells = new LinkedHashMap<>();
+         entry.previous().forEach((pos, before) -> {
+            boolean known = after.containsKey(pos) || world.isLoaded(pos);
+            BlockState now = after.containsKey(pos) ? after.get(pos) : known ? world.get(pos) : null;
+            BlockState placed = entry.placed().get(pos);
+            boolean foreign = now != null && placed != null && UndoRules.changedByOthers(now, placed, before);
+            if (foreign && !changed.equals("overwrite")) {
+               conflicts.add(pos.toShortString() + " is now " + now.typeHolder().getRegisteredName()
+                  + " (the build placed " + placed.typeHolder().getRegisteredName() + ")");
+               return;
+            }
+
+            cells.put(pos, before);
+            if (!after.containsKey(pos) && now != before && holdsItems(level, pos)) {
+               containers.add(pos);
+            }
+
+            after.put(pos, before);
+         });
+         restore.add(cells);
+      }
+
+      if (!conflicts.isEmpty() && changed.equals("refuse")) {
+         throw new ToolException("Nothing was undone: " + conflicts.size() + " block(s) were changed by somebody after the build, "
+            + "and undo would overwrite them:\n  " + String.join("\n  ", conflicts.subList(0, Math.min(15, conflicts.size())))
+            + "\nAsk the user, then repeat with changed=keep (undo the rest, leave these) or changed=overwrite (undo these too).");
+      }
+
+      return new UndoPlan(level, entries, restore, new ArrayList<>(containers));
+   }
+
+   private static boolean hasCommand(String name) {
+      ClientPacketListener connection = mc().getConnection();
+      return connection != null && connection.getCommands().getRoot().getChild(name) != null;
+   }
+
    private JsonElement runCommand(Args args) throws Exception {
       String command = args.string("command").trim();
       String cmd = command.startsWith("/") ? command.substring(1) : command;
@@ -1860,14 +2216,41 @@ public final class BuilderTools {
          throw new ToolException(refused);
       }
 
+      int[] box = RawCommands.blockBox(cmd);
+      if (box != null) {
+         List<BlockPos> containers = onClient(() -> {
+            ClientLevel level = level();
+            List<BlockPos> found = new ArrayList<>();
+            for (BlockPos pos : BlockPos.betweenClosed(box[0], box[1], box[2], box[3], box[4], box[5])) {
+               if (holdsItems(level, pos)) {
+                  found.add(pos.immutable());
+               }
+            }
+
+            return found;
+         });
+         guardContainers(containers, args.bool("allow_container_loss", false), "Not sent");
+      }
+
       List<String> lines = BuildQueue.startCapture();
+      SummonCommand[] summon = new SummonCommand[1];
+      java.util.Set<java.util.UUID> before = new HashSet<>();
+      ClientLevel[] sentIn = new ClientLevel[1];
 
       try {
          onClient(() -> {
-            self();
+            LocalPlayer player = self();
             ClientPacketListener connection = mc().getConnection();
             if (connection == null) {
                throw new ToolException("Not connected.");
+            }
+
+            summon[0] = SummonCommand.parse(cmd, player.getX(), player.getY(), player.getZ());
+            if (summon[0] != null) {
+               sentIn[0] = level();
+               for (Entity e : sentIn[0].entitiesForRendering()) {
+                  before.add(e.getUUID());
+               }
             }
 
             connection.sendCommand(cmd);
@@ -1883,6 +2266,35 @@ public final class BuilderTools {
       JsonArray out = new JsonArray();
       lines.forEach(out::add);
       o.add("chat_feedback", out);
+      if (summon[0] != null) {
+         int undoId = onClient(() -> {
+            ClientLevel level = level();
+            if (level != sentIn[0]) {
+               return -1;
+            }
+
+            List<java.util.UUID> made = new ArrayList<>();
+            for (Entity e : level.entitiesForRendering()) {
+               if (e instanceof Player || before.contains(e.getUUID())) {
+                  continue;
+               }
+
+               String type = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString();
+               if (summon[0].matches(type, e.getX(), e.getY(), e.getZ())) {
+                  made.add(e.getUUID());
+               }
+            }
+
+            // More than one new entity of the kind: which one is ours cannot be told, and undo kills.
+            return made.size() == 1 ? this.undo.pushEntities(worldKey(level), made, System.currentTimeMillis()) : -1;
+         });
+         if (undoId >= 0) {
+            o.addProperty("undo_id", undoId);
+         } else {
+            o.addProperty("undo_note", "this summon is not in the undo history (no single new entity of that type was seen)");
+         }
+      }
+
       return o;
    }
 

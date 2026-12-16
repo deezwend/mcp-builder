@@ -360,3 +360,28 @@ colors.json kullanılır. Bu bölümdeki araçlar gerçek dünyayı değiştirme
 
 `py -3 tools/test_planning.py` çevrimdışı testleri çalıştırır. 25591 portundaki ayrı test
 istemcisine MCPBUILDER_URL ve MCPBUILDER_CONFIG ile bağlanıldığında --game eklenebilir.
+
+## Mod 0.9.0 ve köprü 1.8.0 · Güvenlik ve doğruluk
+
+- **Parçalı build:** `build(resume=true)` kaldığı parçadan, aynı parça boyutuyla ve aynı dünyada devam eder.
+  İptal edilen ya da hata veren parçada durur, sonrakileri göndermez.
+- **Boyut ya da dünya değişimi:** Oyuncu başka boyuta ya da dünyaya geçerse çalışan ve sıradaki işler iptal edilir.
+- **Dolu kaplar:** İçinde eşya olan sandık, fıçı vb. üstüne build, `fill`, undo ya da ham `setblock`/`fill`
+  reddedilir. Sunucu NBT vermiyorsa içerik bilinmez ve yine reddedilir. Eşyalar silinecekse
+  `allow_container_loss=true`; okunabilen içerik undo ile geri gelir.
+- **Undo:** Kayıt ait olduğu sunucu ve boyuta bağlıdır; başka yerde çağrılırsa geçmiş değişmez. Build'den sonra
+  biri başka blok koyduysa hiçbir şey geri alınmaz; `changed=keep` onları bırakır, `changed=overwrite` üstlerine yazar.
+- **Summon:** `command` ile oluşturulan ve tek başına ayırt edilebilen entity undo'ya girer. Arka arkaya summon'lar
+  tek adımdır. Aynı anda aynı türden birden çok entity belirirse kayıt tutulmaz ve yanıt bunu söyler.
+- **Blok verisi:** `scan(save_blueprint=...)` tabela yazısı, sancak deseni, kafa, çömlek ve (NBT izni varsa) kap
+  içeriğini `block_entities` olarak kaydeder; `build` bloklardan sonra `/data` ile yazar. 256 karaktere bölünemeyen
+  değerler (ör. uzun kafa dokusu) atlanır ve listelenir. `replace_filter` ile verilen build'de veri yazılmaz.
+- **Walk:** Elle açılan kapılar açık hâlinin şekliyle, çarpışan entity'ler (tekne, shulker) engel olarak hesaplanır.
+  `check` ters dönük kapıları `door` olarak bildirir.
+- **Zamanla değişenler:** `check`, `preview`, `build` ve `audit_build` çürüyecek yaprak, waxed olmayan bakır,
+  eriyecek buz/kar, ölecek mercan, lav/ateş yanındaki yanıcı blok ve (check'te) soğuk biyomda açık suyu bildirir.
+- **Redstone modeli:** Bir blok yukarı/aşağı giden tel ve katı blok üzerinden güçlü/zayıf besleme eklendi. Modelde
+  olmayan parça (hopper, ray, dispenser...) ya da olası quasi-connectivity varsa sonuç `status: INCOMPLETE` olur.
+
+Testler: `py -3 tools/test_safety.py` (oyunsuz), `gradlew harness` (oyunsuz, gerçek blok koduyla),
+`py -3 tools/ingame_safety_test.py` (`gradlew runTestClient` ile açılan ayrı test istemcisinde).

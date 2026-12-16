@@ -2,6 +2,7 @@
 from collections import OrderedDict, deque
 from uuid import uuid4
 
+import aging
 import design
 import architecture as arch
 import circuit
@@ -236,11 +237,14 @@ class Planning:
         if report["issue_counts"]:
             warnings.append("interior_findings")
         output = dict(mode="virtual" if virtual else "live", read_cells=len(grid), interior=report,
-                      physics=physical(grid), lint=design.lint(grid, lighting=False, max_items=25))
+                      physics=physical(grid), lint=design.lint(grid, lighting=False, max_items=25),
+                      changes_over_time=aging.findings(grid, planned=virtual))
         if output["physics"]["estimated_zero_block_light"]["count"] and virtual:
             warnings.append("estimated_dark_cells")
         if output["lint"]:
             warnings.append("structural_lint")
+        if output["changes_over_time"]:
+            warnings.append("changes_over_time")
         if output["physics"]["gravity_risk"]["count"] or output["physics"]["fluid_open_faces"]["count"]:
             warnings.append("physics")
         route = plan.get("walk")
