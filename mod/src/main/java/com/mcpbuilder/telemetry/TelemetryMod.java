@@ -14,9 +14,18 @@ import net.neoforged.neoforge.server.permission.events.PermissionGatherEvent;
 @Mod("mcpbuilder")
 public final class TelemetryMod {
    public TelemetryMod(IEventBus modBus, ModContainer container) {
-      container.registerConfig(ModConfig.Type.LOCAL, TelemetryConfig.SPEC, "mcpbuilder-telemetry-server.toml");
+      container.registerConfig(localConfigType(), TelemetryConfig.SPEC, "mcpbuilder-telemetry-server.toml");
       modBus.addListener(TelemetryNet::register);
       NeoForge.EVENT_BUS.addListener((PermissionGatherEvent.Nodes event) -> event.addNodes(TelemetryNet.PERMISSION));
       ServerTelemetry.listen(NeoForge.EVENT_BUS);
+   }
+
+   // FML 12.0.0 called unsynced configs COMMON. Avoid linking either renamed enum field.
+   static ModConfig.Type localConfigType() {
+      try {
+         return ModConfig.Type.valueOf("LOCAL");
+      } catch (IllegalArgumentException olderLoader) {
+         return ModConfig.Type.valueOf("COMMON");
+      }
    }
 }
