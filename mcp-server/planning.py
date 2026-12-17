@@ -3,6 +3,7 @@ from collections import OrderedDict, deque
 from uuid import uuid4
 
 import aging
+import audit_checks
 import design
 import architecture as arch
 import circuit
@@ -38,9 +39,11 @@ def register(register_tool, api, xyz, box):
                   "walk uses local coordinates. Returns scene_id, overwrites, gravity, fluids, light and room report.",
                   {**plan, **box, "render": {"type": "boolean"}, "headroom": indoor["headroom"]}, [])
     register_tool("audit_build", "Read-only consolidated audit. Optional start in world coordinates tests routes to detected rooms "
-                  "in live mode. In virtual mode supply walk to simulate_build first. "+region,
+                  "in live mode. In virtual mode supply walk to simulate_build first. checks adds read-only deep checks, "
+                  "each reported as pass, warn, fail or unknown. "+region,
                   {**indoor, **timing, "start": xyz, "blueprint_file": string, "origin": xyz, "rotation": api.s.ROT,
-                   "strict_empty": {"type": "boolean"}, "seconds": {"type": "number", "minimum": 0.1, "maximum": 60}}, [])
+                   "strict_empty": {"type": "boolean"}, "seconds": {"type": "number", "minimum": 0.1, "maximum": 60},
+                   **audit_checks.schema_properties()}, [])
 
 
 def physical(grid):
@@ -83,6 +86,7 @@ def physical(grid):
 class Planning:
     def init_plans(self):
         self.scenes = OrderedDict()
+        self.auditing = False
 
     def region(self, args, terrain=False):
         if "scene_id" in args:
@@ -224,6 +228,9 @@ class Planning:
         return dict(scene_id=key, world_edited=False, plan=meta, audit=report)
 
     def audit_build(self, args):
+        if self.auditing:
+            raise ValueError("audit_build cannot run from inside one of its own deep checks")
+        deep = audit_checks.prepare(self.s, args)
         scene = self.region(args)
         virtual = "plan" in scene
         if virtual and any(k in args for k in ("start", "seconds", "blueprint_file")):
@@ -324,6 +331,13 @@ class Planning:
         output.update(failed=blocked, warnings=warnings, unverified=missing,
                       status="FAIL" if blocked else "INCOMPLETE" if missing else "WARN" if warnings else "PASS",
                       scope="Sampled client observations. Appearance, plugin behavior and server physics require separate tests.")
+        if deep:
+            self.auditing = True
+            try:
+                results = audit_checks.run(self.s, deep, args)
+            finally:
+                self.auditing = False
+            audit_checks.merge(output, results, audit_checks.consistency(self, args, scene), scene)
         return output
 
 

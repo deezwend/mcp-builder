@@ -12,6 +12,7 @@ from itertools import product
 
 def tools(server):
     d = Diagnostics(server)
+    server.PLAN_SCENES = d.scenes
     xyz = server.XYZ
     box = {"from": xyz, "to": xyz}
     string = {"type": "string"}
@@ -244,8 +245,9 @@ class Diagnostics(planning.Planning):
                     scope="Tracked client displays only. Occlusion and render result require screenshots.")
 
     def check_geometry(self, args):
+        import display_geometry
         lo, hi, _ = self.bounds(args)
-        grid, _, _ = self.read(args)
+        grid, entities, _ = self.read(args, True)
         axis = {"x": 0, "z": 2}[args.get("axis", "x")]
         ids = {p: self.s.parse_state(s)[0] for p, s in grid.items() if not self.s.is_air(s)}
         gaps, isolated, asymmetric = [], [], []
@@ -266,7 +268,8 @@ class Diagnostics(planning.Planning):
             if p in ids and not adjacent:
                 isolated.append(p)
         return dict(mirror_differences=sample(asymmetric), isolated_in_box=sample(isolated),
-                    possible_single_gaps=sample(gaps), scope="ID comparison. Openings and asymmetry can be intentional.")
+                    possible_single_gaps=sample(gaps), scope="ID comparison. Openings and asymmetry can be intentional.",
+                    **display_geometry.mirror_report(self.s, grid, entities, lo, hi, "xz"[axis // 2]))
 
     @staticmethod
     def duration(args):

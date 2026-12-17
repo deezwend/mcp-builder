@@ -2,6 +2,33 @@
 
 Minecraft "MCP Builder" modu (NeoForge 26.3) için Hermes Agent MCP köprüsü.
 
+## Köprü 2.1.0 ve mod 0.12.0
+
+Köprü 86 araç sunar. Bunlardan bazıları modun 41 yerel aracından birkaçını birlikte kullanır.
+Modu güncelledikten sonra Minecraft'ı ve köprüyü yeniden başlatın. Kamera, hareket,
+geri alma önizlemesi ve telemetri için yeni mod gerekir.
+
+İlk denetim için `audit_build` aracına `from`, `to` ve `checks: ["all"]` verin.
+Projeye özgü verileri `check_options` ile iletin. Planı, farm türünü veya ölçüm verilerini
+sağlamadığınızda ilgili kontroller eksik kalabilir. Denetim oyuncuyu hareket ettirmez.
+
+| Alan | Kılavuz |
+| --- | --- |
+| Birleşik sonuçlar ve eksik ölçümler | [audit_build](../docs/audit.md) |
+| Blok durumları, boşluklar ve NBT | [Tam doğrulama](../docs/full_verify.md) |
+| Display teması, kesişim ve simetri | [Geometri](../docs/display_geometry.md) |
+| Serbest kamera ve gündüz/gece çekimi | [Kamera](../docs/camera.md) |
+| Oda, görüş hattı ve mobilya kullanımı | [İç mekân](../docs/room_tools.md) |
+| Su, lav ve çevresel risk tahminleri | [Sıvılar](../docs/fluid_tools.md) |
+| Eşya akışı ve üretim ölçümü | [Farm](../docs/farm_tools.md) |
+| Gerçek oyuncu hareketi ve geri alma önizlemesi | [Rota testi](../docs/traversal.md) |
+| Sunucu ölçümleri ve çok noktalı redstone kaydı | [Telemetri](../docs/telemetry.md) |
+
+`test_traversal` varsayılan olarak yalnızca planı kontrol eder. `execute: true` gerçek oyuncuyu yürütür.
+`server_telemetry` ve `record_redstone` tek oyunculu dünyada entegre sunucuyu kullanabilir.
+Uzak sunucudan ölçüm için uyumlu NeoForge sunucusunda mod, sunucu ayarında açık izin ve yetki gerekir.
+İstemci ölçümlerini sunucunun bütün olaylarının kaydı olarak yorumlamayın.
+
 ```
 Hermes Agent  ──stdio(MCP)──▶  server.py  ──HTTP JSON-RPC──▶  127.0.0.1:25590/mcp
                                                               (MCP Builder modu, oyun içinde)

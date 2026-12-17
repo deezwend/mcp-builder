@@ -61,6 +61,14 @@ class ViewsTests(unittest.TestCase):
 
 
 class PlacementReportTests(unittest.TestCase):
+    def test_landed_with_state_or_liquid_differences(self):
+        for kind in ("state", "liquid"):
+            text = server.summarize_job({"state": "done", "placed_check": {
+                "checked": 3, "wrong": 0, kind + "_differences": 1, kind + "_examples": ["1 2 3"]}})
+            self.assertNotIn("all 3 blocks are as planned", text)
+            self.assertIn(f"1 {kind} differences", text)
+            self.assertIn("1 2 3", text)
+
     def test_all_landed(self):
         text = server.summarize_job({"state": "done", "placed_check": {"checked": 40, "wrong": 0, "unloaded": 0}})
         self.assertIn("all 40 blocks are as planned", text)

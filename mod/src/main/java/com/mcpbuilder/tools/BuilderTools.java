@@ -17,6 +17,7 @@ import com.mcpbuilder.world.BlockData;
 import com.mcpbuilder.world.CommandGuard;
 import com.mcpbuilder.world.SummonCommand;
 import com.mcpbuilder.world.UndoRules;
+import com.mcpbuilder.world.UndoInspector;
 import com.mcpbuilder.world.Details;
 import com.mcpbuilder.world.GapRules;
 import com.mcpbuilder.world.GlazingRules;
@@ -697,6 +698,9 @@ public final class BuilderTools {
       }
 
       Diagnostics.register(tools);
+      CameraTools.register(tools);
+      TelemetryTools.register(tools);
+      TraversalTools.register(tools, this.undo);
       DisplayTool.register(tools, this.undo);
       MoveTool.register(tools, this.undo, (level, states) -> this.violations(level, WorldView.of(level), states));
       tools.add(new Tool("read_block_data",
@@ -2089,7 +2093,7 @@ public final class BuilderTools {
 
    /** What an undo will do, worked out before anything is taken off the history. */
    private record UndoPlan(ClientLevel level, List<UndoHistory.Entry> entries, List<Map<BlockPos, BlockState>> restore,
-                           List<BlockPos> containers) {
+                           List<BlockPos> containers, Map<BlockPos, String> expectedItems) {
    }
 
    private JsonElement undo(Args args) throws Exception {
@@ -2108,9 +2112,7 @@ public final class BuilderTools {
       Integer id = args.has("id") ? args.integer("id", 0) : null;
       UndoPlan plan = onClient(() -> this.planUndo(steps, id, changed));
       // Contents of containers that the undo removes are only lost with permission.
-      Map<BlockPos, String> ours = new HashMap<>();
-      plan.entries().forEach(entry -> ours.putAll(entry.placedData()));
-      guardContainers(plan.containers(), args.bool("allow_container_loss", false), "Nothing was undone", ours);
+      guardContainers(plan.containers(), args.bool("allow_container_loss", false), "Nothing was undone", plan.expectedItems());
       List<BuildQueue.Job> jobs = onClient(() -> {
          ClientLevel level = level();
          if (level != plan.level()) {
@@ -2237,6 +2239,7 @@ public final class BuilderTools {
       List<String> conflicts = new ArrayList<>();
       java.util.Set<BlockPos> containers = new java.util.LinkedHashSet<>();
 
+      Map<BlockPos, String> expectedItems = new HashMap<>();
       for (UndoHistory.Entry entry : entries) {
          Map<BlockPos, BlockState> cells = new LinkedHashMap<>();
          entry.previous().forEach((pos, before) -> {
@@ -2251,8 +2254,10 @@ public final class BuilderTools {
             }
 
             cells.put(pos, before);
-            if (!after.containsKey(pos) && (now != before || entry.placedData().containsKey(pos)) && holdsItems(level, pos)) {
-               containers.add(pos);
+            // A newer state-only undo may leave the live inventory intact for an older step to clear.
+            if (UndoInspector.resetsInventory(entry, pos, now, before) && holdsItems(level, pos) && containers.add(pos)) {
+               String recorded = entry.placedData().get(pos);
+               if (recorded != null) expectedItems.put(pos, recorded);
             }
 
             after.put(pos, before);
@@ -2266,7 +2271,7 @@ public final class BuilderTools {
             + "\nAsk the user, then repeat with changed=keep (undo the rest, leave these) or changed=overwrite (undo these too).");
       }
 
-      return new UndoPlan(level, entries, restore, new ArrayList<>(containers));
+      return new UndoPlan(level, entries, restore, new ArrayList<>(containers), expectedItems);
    }
 
    static boolean hasCommand(String name) {

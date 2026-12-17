@@ -115,6 +115,41 @@ def containers():
     time.sleep(1.2)
 
 
+def refilled_chest():
+    """Use an empty cell on the development server and remove only the test items."""
+    at = [12, 148, 40]
+    assert not call("get_player_info").get("multiplayer") and state(at) == "minecraft:air"
+    command("setblock 12 148 40 minecraft:chest[facing=north]")
+    original = state(at)
+    command('data merge block 12 148 40 {Items:[{Slot:0b,id:"minecraft:diamond",count:7}]}')
+    assert nbt(at)["Items"][0]["count"] == 7
+    place([[*at, "minecraft:stone"]], allow_container_loss=True)
+    assert state(at) == "minecraft:stone"
+    op = history()[0]
+    command("setblock 12 148 40 minecraft:chest[facing=north]")
+    command('data merge block 12 148 40 {Items:[{Slot:0b,id:"minecraft:emerald",count:3}]}')
+    assert state(at) == original and history()[0] == op
+    report = call("undo_conflict_report", id=op)
+    check("preview detects refilled chest", "container_with_items" in json.dumps(report), report)
+    error = refused("undo", id=op)
+    check("undo refuses an identical but refilled chest", "with items in them" in error, error)
+    time.sleep(1)
+    item = nbt(at)["Items"][0]
+    check("new inventory and history preserved", item["id"] == "minecraft:emerald" and item["count"] == 3
+          and history()[0] == op, item)
+    if failures:
+        return
+    command("data remove block 12 148 40 Items")
+    undo(id=op)
+    item = nbt(at)["Items"][0]
+    check("emptying it allows original contents to return", item["id"] == "minecraft:diamond"
+          and item["count"] == 7, item)
+    if not failures:
+        command("data remove block 12 148 40 Items")
+        command("setblock 12 148 40 minecraft:air")
+        assert state(at) == "minecraft:air"
+
+
 def changed_blocks():
     print("undo after the player built on top")
     row = [[x, 100, 8, "minecraft:stone"] for x in range(2, 5)]
@@ -292,7 +327,7 @@ def main():
     time.sleep(3)
     call("protect_area", action="clear")
     only = sys.argv[1:]
-    for part in (containers, changed_blocks, summons, block_data, walking, aging, redstone, dimensions):
+    for part in (containers, refilled_chest, changed_blocks, summons, block_data, walking, aging, redstone, dimensions):
         if not only or part.__name__ in only:
             part()
     print(f"{failures} failure(s)")

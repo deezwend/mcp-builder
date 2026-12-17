@@ -39,6 +39,14 @@ import aging
 import design
 import views
 import diagnostics
+import display_geometry
+import room_tools
+import full_verify
+import camera_tools
+import farm_tools
+import fluid_tools
+import traversal_tools
+import telemetry_tools
 import displays_intent
 import shapes_tool
 import surface
@@ -46,7 +54,7 @@ import circulation
 import organic
 
 SERVER_NAME = "mcpbuilder-hermes"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.0"
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PORT = 25590
 
@@ -677,8 +685,13 @@ def format_placed(check: dict) -> list[str]:
         lines += [f"    {line}" for line in (check.get("examples") or [])[:12]]
         if wrong > 12:
             lines.append(f"    ... and {wrong - min(12, len(check.get('examples') or []))} more")
-    elif checked:
+    elif checked and not (check.get("state_differences") or check.get("liquid_differences")):
         lines.append(f"  checked in the world: all {checked} blocks are as planned")
+    for kind in ("state", "liquid"):
+        count = check.get(kind + "_differences")
+        if count:
+            lines.append(f"  REVIEW: {count} {kind} differences in {checked} checked cells. Verify before repair.")
+            lines.extend(f"    {example}" for example in (check.get(kind + "_examples") or [])[:12])
     if unloaded:
         lines.append(f"  {unloaded} block(s) could not be checked: their chunks are not loaded")
     return lines
@@ -1196,9 +1209,10 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
             failed += int(res.get("failed") or 0)
             errors += (res.get("errors") or [])[:5]
             check = res.get("placed_check") or {}
-            for key in ("checked", "wrong", "unloaded"):
-                placed[key] += int(check.get(key) or 0)
-            placed["examples"] += check.get("examples") or []
+            for key in ("checked", "wrong", "unloaded", "state_differences", "liquid_differences"):
+                placed[key] = placed.get(key, 0) + int(check.get(key) or 0)
+            for key in ("examples", "state_examples", "liquid_examples"):
+                placed[key] = (placed.get(key, []) + (check.get(key) or []))[:12]
             _merge_tile_report(acc, res)
             state = str(res.get("state") or "")
             if state.startswith("cancelled"):
@@ -3159,7 +3173,12 @@ TOOLS += [
 ]
 
 TOOLS.extend(diagnostics.tools(sys.modules[__name__]))
+for _module in (display_geometry, room_tools, full_verify, camera_tools, farm_tools, fluid_tools,
+                traversal_tools, telemetry_tools):
+    TOOLS.extend(_module.tools(sys.modules[__name__]))
 TOOL_MAP = {t["name"]: t for t in TOOLS}
+if len(TOOL_MAP) != len(TOOLS):
+    raise RuntimeError("Duplicate MCP tool name")
 
 # The mod accepts these from scripts. A model is not offered them and cannot pass them through: when its design
 # leaves a gap it is the design that has to change.

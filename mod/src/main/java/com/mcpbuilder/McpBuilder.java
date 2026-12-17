@@ -24,6 +24,7 @@ public class McpBuilder {
       modContainer.registerConfig(Type.STARTUP, Config.SPEC);
       modEventBus.addListener(this::onClientSetup);
       NeoForge.EVENT_BUS.addListener(com.mcpbuilder.tools.Diagnostics::tick);
+      NeoForge.EVENT_BUS.addListener(com.mcpbuilder.client.TraversalDriver::tick);
       NeoForge.EVENT_BUS.addListener(BuildQueue::onClientTick);
       NeoForge.EVENT_BUS.addListener(BuildQueue::onSystemChat);
       NeoForge.EVENT_BUS.addListener(CleanCapture::onAfterLevel);
