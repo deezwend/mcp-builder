@@ -88,5 +88,9 @@
   "mcpbuilder.configuration.allowRemote": "Uzaktan ölçüme izin ver",
   "mcpbuilder.configuration.allowRemote.tooltip": "Yalnız mod bir sunucuda çalışıyorsa önemlidir: yetkili oyuncular orada ölçüm alabilir mi.",
   "mcpbuilder.configuration.maxRecordDistance": "Ölçüm uzaklığı",
-  "mcpbuilder.configuration.maxRecordDistance.tooltip": "Redstone kaydı oyuncudan en çok kaç blok uzakta alınabilir."
+  "mcpbuilder.configuration.maxRecordDistance.tooltip": "Redstone kaydı oyuncudan en çok kaç blok uzakta alınabilir.",
+  "mcpbuilder.undo.no_entry": "%s tek başına geri alınamaz. Önce %s ile durdur, sonra yapımı geri al.",
+  "mcpbuilder.undo.not_begun": "İlk blok konmadan durduruldu: %s. Geri alınacak bir şey yoktu.",
+  "mcpbuilder.undo.refused.newer": "Geri alınmadı: daha yeni bir yapım %s ile aynı blokları değiştirdi. Önce onu geri al.",
+  "mcpbuilder.undo.refused.gone": "Geri alınmadı: bu yapım artık geçmişte yok."
 }

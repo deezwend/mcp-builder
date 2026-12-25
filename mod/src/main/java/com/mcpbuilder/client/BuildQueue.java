@@ -47,6 +47,14 @@ public final class BuildQueue {
    private static final PauseGate pause = new PauseGate();
    private static final List<Listener> listeners = new CopyOnWriteArrayList<>();
    private static long tick;
+   private static int playerStops;
+   /** The latest finished jobs, so that whoever waits for one is not told about another. */
+   private static final Map<Integer, BuildQueue.Job> ended = new java.util.LinkedHashMap<>() {
+      @Override
+      protected boolean removeEldestEntry(Map.Entry<Integer, BuildQueue.Job> eldest) {
+         return this.size() > 64;
+      }
+   };
 
    /** Told about every job that ended, on the client thread. */
    public interface Listener {
@@ -91,6 +99,7 @@ public final class BuildQueue {
       job.expected = expected == null || expected.isEmpty() ? null : expected;
       job.box = box(job.expected);
       if (commands.isEmpty()) {
+         ended.put(job.id, job);
          job.done.complete(job.status("done"));
          last = job;
          return job;
@@ -100,14 +109,48 @@ public final class BuildQueue {
       }
    }
 
+   /**
+    * The player pressed cancel or undo. Jobs report how often that had happened when they were queued, and an agent that
+    * sends a build in parts names that number with the next part, which is refused when it has changed since.
+    */
+   public static void playerStopped() {
+      playerStops++;
+   }
+
+   public static int playerStops() {
+      return playerStops;
+   }
+
+   /** One particular job: waiting, running or lately ended. Null when it is not known (any more). */
+   public static JsonObject statusOf(int id) {
+      if (current != null && current.id == id) {
+         return waiting(current);
+      }
+
+      for (BuildQueue.Job job : queue) {
+         if (job.id == id) {
+            return waiting(job);
+         }
+      }
+
+      BuildQueue.Job job = ended.get(id);
+      return job == null ? null : job.done.getNow(null);
+   }
+
+   private static JsonObject waiting(BuildQueue.Job job) {
+      JsonObject o = job.status("running");
+      if (pause.paused()) {
+         o.addProperty("paused", true);
+      }
+
+      return o;
+   }
+
    public static JsonObject status() {
       JsonObject o = new JsonObject();
       // Between two jobs the next one counts as running, so that nobody takes the queue for finished.
       BuildQueue.Job running = current != null ? current : queue.peek();
-      JsonObject job = running == null ? null : running.status("running");
-      if (job != null && pause.paused()) {
-         job.addProperty("paused", true);
-      }
+      JsonObject job = running == null ? null : waiting(running);
 
       o.add("current", job);
       o.addProperty("queued_jobs", current != null || queue.isEmpty() ? queue.size() : queue.size() - 1);
@@ -152,6 +195,9 @@ public final class BuildQueue {
          }
       }
 
+      ended.put(job.id, job);
+      job.expected = null; // large, and nobody compares it any more
+      job.wrong = Map.of();
       job.done.complete(job.status(state));
    }
 
@@ -426,6 +472,7 @@ public final class BuildQueue {
       /** The client level the job was planned against. */
       final Object level = Minecraft.getInstance().level;
       final CompletableFuture<JsonObject> done = new CompletableFuture<>();
+      final int stopsBefore = playerStops;
       final long startedAt = java.lang.System.currentTimeMillis();
       int sent;
       int succeeded;
@@ -517,6 +564,7 @@ public final class BuildQueue {
             o.add("errors", arr);
          }
 
+         o.addProperty("player_stops", this.stopsBefore);
          o.addProperty("seconds", Math.round((java.lang.System.currentTimeMillis() - this.startedAt) / 100.0) / 10.0);
          if (state.equals("done") && this.succeeded == 0 && this.failed == 0 && this.noChange == 0 && this.sent > 0) {
             o.addProperty("note", "No command feedback received (sendCommandFeedback may be off). Verify with scan_region.");

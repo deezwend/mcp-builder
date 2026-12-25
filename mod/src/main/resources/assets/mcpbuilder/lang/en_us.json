@@ -88,5 +88,9 @@
   "mcpbuilder.configuration.allowRemote": "Allow remote measurements",
   "mcpbuilder.configuration.allowRemote.tooltip": "Only matters where the mod runs on a server: whether operators may take measurements there.",
   "mcpbuilder.configuration.maxRecordDistance": "Measuring distance",
-  "mcpbuilder.configuration.maxRecordDistance.tooltip": "How far from the player redstone may be recorded, in blocks."
+  "mcpbuilder.configuration.maxRecordDistance.tooltip": "How far from the player redstone may be recorded, in blocks.",
+  "mcpbuilder.undo.no_entry": "%s cannot be undone by itself. Stop it with %s first, then undo the build.",
+  "mcpbuilder.undo.not_begun": "Stopped before the first block: %s. There was nothing to undo.",
+  "mcpbuilder.undo.refused.newer": "Nothing was undone: a newer build changed the same blocks as %s. Undo that one first.",
+  "mcpbuilder.undo.refused.gone": "Nothing was undone: this build is no longer in the history."
 }

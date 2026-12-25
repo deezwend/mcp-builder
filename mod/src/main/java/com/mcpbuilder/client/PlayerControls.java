@@ -8,6 +8,7 @@ import com.mcpbuilder.live.PauseGate;
 import com.mcpbuilder.live.SecondPress;
 import com.mcpbuilder.mcp.ToolException;
 import com.mcpbuilder.tools.BuilderTools;
+import com.mcpbuilder.world.UndoHistory;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
@@ -100,6 +101,8 @@ public final class PlayerControls {
 
    private static void cancel() {
       undoPress.forget();
+      // Also with nothing running: it may be the moment between two parts of a large build.
+      BuildQueue.playerStopped();
       int n = BuildQueue.cancelAll(BY_PLAYER);
       LiveShow.stopped();
       if (n == 0) {
@@ -124,45 +127,61 @@ public final class PlayerControls {
 
       long now = System.currentTimeMillis();
       if (running != null) {
-         if (!undoPress.press("stop " + running.id(), now)) {
-            say(ChatFormatting.YELLOW, "mcpbuilder.undo.confirm_running", running.label());
+         UndoHistory.Entry entry = BuilderTools.undoOf(running);
+         if (entry == null) {
+            // Sign texts or a command: undoing "it" would take an earlier build the player did not mean.
+            say(ChatFormatting.YELLOW, "mcpbuilder.undo.no_entry", running.label(), CANCEL.getTranslatedKeyMessage());
+            return;
+         }
+
+         String name = name(entry);
+         if (!undoPress.press("stop " + name, now)) {
+            say(ChatFormatting.YELLOW, "mcpbuilder.undo.confirm_running", name);
             return;
          }
 
          undoing = true;
+         BuildQueue.playerStopped();
          BuildQueue.cancelAll(BY_PLAYER);
          LiveShow.stopped();
-         BuildQueue.scheduleAfterTicks(SETTLE_TICKS, PlayerControls::startUndo);
+         if (running.sent() == 0) {
+            undoing = false;
+            say(ChatFormatting.GREEN, "mcpbuilder.undo.not_begun", name);
+            return;
+         }
+
+         BuildQueue.scheduleAfterTicks(SETTLE_TICKS, () -> startUndo(entry.id()));
          return;
       }
 
-      String newest = BuilderTools.newestUndo();
+      UndoHistory.Entry newest = BuilderTools.newestUndo();
       if (newest == null) {
          say(ChatFormatting.GRAY, "mcpbuilder.undo.refused.empty");
          return;
       }
 
-      if (confirm && !undoPress.press(newest, now)) {
-         say(ChatFormatting.YELLOW, "mcpbuilder.undo.confirm", newest, UNDO.getTranslatedKeyMessage());
+      if (confirm && !undoPress.press(name(newest), now)) {
+         say(ChatFormatting.YELLOW, "mcpbuilder.undo.confirm", name(newest), UNDO.getTranslatedKeyMessage());
          return;
       }
 
       undoPress.forget();
       undoing = true;
-      startUndo();
+      BuildQueue.playerStopped();
+      startUndo(newest.id());
    }
 
-   private static void startUndo() {
+   private static String name(UndoHistory.Entry entry) {
+      return entry.label() + " #" + entry.id();
+   }
+
+   private static void startUndo(int id) {
       // Asking the server what is in the chests may take seconds and must not happen on the client thread.
       Thread worker = new Thread(() -> {
          try {
-            List<BuildQueue.Job> jobs = BuilderTools.undoNewest();
+            List<BuildQueue.Job> jobs = BuilderTools.undoByPlayer(id);
             Minecraft.getInstance().execute(() -> {
                undoing = false;
-               if (jobs.isEmpty()) {
-                  say(ChatFormatting.GRAY, "mcpbuilder.undo.refused.empty");
-               }
-
                for (BuildQueue.Job job : jobs) {
                   say(ChatFormatting.GRAY, "mcpbuilder.undo.started", undone(job));
                   // Not a word about success before the job itself has ended and looked at the world.

@@ -184,6 +184,44 @@ def pausing():
     check("F9 with nothing running says so", len(chat.lines()) == 1, chat.lines())
 
 
+def confirmed():
+    print("F10 takes exactly the build the player agreed to")
+    fill([201, 100, 201], [250, 122, 250], "minecraft:air")
+    a, b = [[202 + 2 * i, 100, 244, "minecraft:stone"] for i in range(5)], [[202 + 2 * i, 100, 248, "minecraft:glass"] for i in range(5)]
+    call("place_blocks", blocks=a)
+    press("key f10")
+    call("place_blocks", blocks=b)
+    chat = Chat()
+    press("key f10")
+    time.sleep(3)
+    check("a build that arrived between the presses is asked about anew", chat.has("?", "5 s") and len(chat.lines()) == 1, chat.lines())
+    check("and both stand", "stone" in state(202, 100, 244) and "glass" in state(202, 100, 248))
+
+    thread, answer = start(pillars(202, 110, 202, 200, "minecraft:oak_planks"))
+    job = call("build_status")["current"]
+    time.sleep(0.5)
+    chat = Chat()
+    press("key f10")
+    press("key f10")
+    c = [[202 + 2 * i, 100, 246, "minecraft:gold_block"] for i in range(5)]
+    call("place_blocks", blocks=c)
+    check("the confirmed build is undone", chat.wait("Undone and checked") or chat.wait("denetlendi", seconds=1), chat.lines())
+    check("its blocks are gone, those of the build sent meanwhile stand",
+          "air" in state(202, 110, 202) and "gold" in state(202, 100, 246), (state(202, 110, 202), state(202, 100, 246)))
+    status = call("build_status", job_id=job["job_id"], wait_seconds=5)
+    check("the agent learns how its own job ended", "stopped by the player" in status["job"]["state"], status)
+
+    first = call("place_blocks", blocks=[[250, 100, 244, "minecraft:stone"]])
+    press("key f9")
+    try:
+        call("place_blocks", blocks=[[250, 100, 246, "minecraft:stone"]], expect_player_stops=first["player_stops"])
+        check("F9 between two parts stops the next one", False)
+    except RuntimeError as error:
+        check("F9 between two parts stops the next one", "stopped by the player" in str(error), error)
+    after = call("place_blocks", blocks=[[250, 100, 246, "minecraft:stone"]])
+    check("a new build is not affected", after["state"] == "done", after)
+
+
 def sessions():
     print("sessions and summaries")
     fill([201, 130, 201], [250, 165, 250], "minecraft:air")
@@ -328,7 +366,7 @@ if __name__ == "__main__":
         call("run_command", command="gamemode spectator")  # does not fall
         call("run_command", command="tp @s 220 180 196 0 30")
         time.sleep(3)
-        parts = {"pausing": pausing, "sessions": sessions, "cinematic": cinematic, "looks": looks, "leaving": leaving}
+        parts = {"pausing": pausing, "confirmed": confirmed, "sessions": sessions, "cinematic": cinematic, "looks": looks, "leaving": leaving}
         for part in sys.argv[1:] or parts:
             parts[part]()
     print(f"\n{passed} passed, {failed} failed")

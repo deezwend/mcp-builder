@@ -94,7 +94,85 @@ class StoppedTests(LiveTestCase):
         self.answers["undo"] = {"undone": [{"state": "done", "job_id": 1}, PAUSED, STOPPED], "remaining_history": []}
         text = server.t_undo({"count": 3})
         self.assertIn("undone: 1 operation(s)", text)
-        self.assertIn("NOT undone yet: 2 operation(s)", text)
+        self.assertIn("NOT completely undone: 2 operation(s)", text)
+
+
+    def test_an_undo_with_missing_blocks_is_not_called_undone(self):
+        good = {"state": "done", "job_id": 1, "placed_check": {"checked": 5, "wrong": 0, "unloaded": 0}}
+        for bad, why in (({"placed_check": {"checked": 5, "wrong": 3}}, "3 block(s) are not back"),
+                         ({"placed_check": {"checked": 5, "wrong": 0, "unloaded": 4}}, "4 block(s) could not be checked"),
+                         ({"failed": 2}, "2 command(s) failed")):
+            self.answers["undo"] = {"undone": [good, {"state": "done", "job_id": 2, **bad}]}
+            text = server.t_undo({"steps": 2})
+            self.assertIn("undone: 1 operation(s)", text)
+            self.assertIn("NOT completely undone: 1", text)
+            self.assertIn(why, text)
+        self.answers["undo"] = {"undone": [good]}
+        self.assertNotIn("NOT", server.t_undo({}))
+
+
+class OtherJobTests(LiveTestCase):
+    """The newest finished job is the player's undo, not the build the bridge waits for."""
+    UNDO = {"state": "done", "job_id": 8, "label": "undo place_blueprint", "commands_sent": 40, "commands_total": 40}
+    BP = {"palette": {"#": "minecraft:stone"}, "layers": [["#" * 60] * 50 for _ in range(10)]}
+
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        p = patch.object(server, "STATE_DIR", pathlib.Path(folder.name))
+        p.start()
+        self.addCleanup(p.stop)
+        self.answers["place_blueprint"] = {**RUNNING, "blocks_to_change": 6000}
+
+    def tiles_sent(self):
+        return sum(name == "place_blueprint" for name, _ in self.calls)
+
+    def test_f10_stops_a_tiled_build(self):
+        self.answers["build_status"] = {"current": None, "last_finished": self.UNDO, "job": STOPPED}
+        text, done = server.build_tiles(self.BP, [0, 64, 0], "none", 6000, 30)
+        self.assertFalse(done)
+        self.assertIn("STOPPED at tile 1/5", text)
+        self.assertEqual(self.tiles_sent(), 1)
+        self.assertEqual(self.calls[-1][1]["job_id"], 7)
+
+    def test_an_older_mod_cannot_tell_and_the_build_stops_as_well(self):
+        self.answers["build_status"] = {"current": None, "last_finished": self.UNDO}
+        text, done = server.build_tiles(self.BP, [0, 64, 0], "none", 6000, 30)
+        self.assertFalse(done)
+        self.assertIn("unknown", text)
+        self.assertEqual(self.tiles_sent(), 1)
+
+    def test_a_single_build_does_not_report_the_undo_as_its_success(self):
+        self.answers["build_status"] = {"current": None, "last_finished": self.UNDO, "job": STOPPED}
+        self.assertIn("stopped this build on purpose", server.finish_build(RUNNING, 5))
+        self.assertIn("cancelled", server.finished_job(RUNNING, 5)["state"])
+
+    def test_block_data_is_not_written_onto_a_stopped_build(self):
+        self.answers["build_status"] = {"current": None, "last_finished": self.UNDO, "job": STOPPED}
+        bp = {"palette": {"#": "minecraft:chest"}, "layers": [["#"]], "block_entities": [{"pos": [0, 0, 0], "snbt": "{}"}]}
+        with patch.object(server, "blueprint_from_args", lambda args: dict(bp)):
+            server.t_build({"origin": [0, 64, 0]})
+            self.assertIn("place_blueprint", [name for name, _ in self.calls])
+        self.assertNotIn("write_block_data", [name for name, _ in self.calls])
+
+    def test_a_job_waiting_behind_another_is_still_running(self):
+        st = {"current": {"state": "running", "job_id": 5}, "last_finished": None}
+        self.assertEqual(server.job_outcome(st, 7)["state"], "running")
+
+    def test_a_stop_between_two_tiles_stops_the_build(self):
+        def mod(name, args=None, timeout=0):
+            self.calls.append((name, args))
+            if args.get("expect_player_stops", 4) != 4 or self.tiles_sent() == 2:
+                raise server.ModError("Nothing was sent: the build was stopped by the player in the game (cancel or undo).")
+            return {"state": "done", "job_id": 7, "player_stops": 4, "blocks_to_change": 6000}
+        with patch.object(server, "mod_tool", mod):
+            text, done = server.build_tiles(self.BP, [0, 64, 0], "none", 6000, 30)
+        self.assertFalse(done)
+        self.assertIn("STOPPED at tile 2/5", text)
+        self.assertNotIn("expect_player_stops", self.calls[0][1])
+        self.assertEqual(self.calls[1][1]["expect_player_stops"], 4)
+        self.assertEqual(self.tiles_sent(), 2)
 
 
 class AnnounceTests(LiveTestCase):

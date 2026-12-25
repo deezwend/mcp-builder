@@ -8,6 +8,7 @@ import com.mcpbuilder.client.BuildQueue;
 import com.mcpbuilder.client.CleanCapture;
 import com.mcpbuilder.client.FreeCamera;
 import com.mcpbuilder.client.LiveShow;
+import com.mcpbuilder.client.PlayerControls;
 import com.mcpbuilder.client.PreviewFrame;
 import com.mcpbuilder.live.Box;
 import com.mcpbuilder.live.BuildSession;
@@ -210,14 +211,22 @@ public final class BuilderTools {
    }
 
    /** What the player's undo would revert, or null when there is nothing. */
-   public static String newestUndo() {
+   public static UndoHistory.Entry newestUndo() {
       List<UndoHistory.Entry> newest = instance == null ? List.of() : instance.undo.peek(1);
-      return newest.isEmpty() ? null : newest.get(0).label() + " #" + newest.get(0).id();
+      return newest.isEmpty() ? null : newest.get(0);
    }
 
-   /** Starts undoing the newest entry and returns at once; the jobs know how it ends. Not on the client thread. */
-   public static List<BuildQueue.Job> undoNewest() throws Exception {
-      return instance == null ? List.of() : instance.startUndo(1, null, "refuse", false);
+   /** The undo entry of a job, or null when it has none. */
+   public static UndoHistory.Entry undoOf(BuildQueue.Job job) {
+      return instance == null || !job.plan().has("undo_id") ? null : instance.undo.find(job.plan().get("undo_id").getAsInt());
+   }
+
+   /**
+    * Starts undoing exactly this entry and returns at once; the jobs know how it ends. Not on the client thread.
+    * Never "the newest one": something else may have become that since the player agreed.
+    */
+   public static List<BuildQueue.Job> undoByPlayer(int id) throws Exception {
+      return instance.startUndo(1, id, "refuse", false);
    }
 
    public static McpHttpServer.Toolset create() {
@@ -249,6 +258,8 @@ public final class BuilderTools {
       JsonObject containerLossArg = Schema.bool(
          "Build even where this destroys the items in a chest, barrel or other container (default false). Undo gives back what could be read."
       );
+      JsonObject expectStopsArg = Schema.integer("For the next part of a build: 'player_stops' of the part before. Refused when the "
+         + "player has pressed cancel or undo since.");
       JsonObject expectWorldArg = Schema.string("Refuse to build unless the player is still in this world, as an earlier result's 'world' named it.");
       JsonObject gapArg = Schema.enumOf(
          "Close half block slits by making slabs double: planned (default; this build and earlier builds of this session), all (also slabs already in the world), off (the slits are intended).",
@@ -355,6 +366,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("allow_container_loss", containerLossArg, false)
                .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -383,6 +395,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("allow_container_loss", containerLossArg, false)
                .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -414,6 +427,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("allow_container_loss", containerLossArg, false)
                .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -444,6 +458,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("allow_container_loss", containerLossArg, false)
                .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -480,6 +495,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("allow_container_loss", containerLossArg, false)
                .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -515,6 +531,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("allow_container_loss", containerLossArg, false)
                .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -556,6 +573,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("allow_container_loss", containerLossArg, false)
                .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -587,6 +605,7 @@ public final class BuilderTools {
             "Progress of the running build (commands sent, succeeded, failed, server error messages) and the result of the last finished one. wait_seconds waits for the current build to finish.",
             Schema.object()
                .prop("wait_seconds", Schema.integer("Wait up to this long for the running build to finish (max 100)."), false)
+               .prop("job_id", Schema.integer("Wait for this job and report it as 'job', whatever else ran after it."), false)
                .prop("cancel", Schema.bool("Cancel the running and queued builds."), false)
                .build(),
             args -> this.buildStatus(new Args(args))
@@ -627,6 +646,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("allow_container_loss", containerLossArg, false)
                .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -660,6 +680,7 @@ public final class BuilderTools {
                .prop("ignore_protected", ignoreProtectedArg, false)
                .prop("allow_container_loss", containerLossArg, false)
                .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false)
                .prop("strict", strictArg, false)
                .prop("gap_fix", gapArg, false)
                .prop("stair_fix", stairArg, false)
@@ -766,7 +787,8 @@ public final class BuilderTools {
          "Give placed blocks their sign text, patterns or items: entries of {pos, snbt}, sent as /data commands behind any running build.",
          Schema.object().prop("entries", Schema.array("{pos:[x,y,z], snbt:\"{...}\"}", new JsonObject()), true)
             .prop("origin", originArg, false).prop("rotation", rotationArg, false)
-            .prop("expect_world", expectWorldArg, false).build(),
+            .prop("expect_world", expectWorldArg, false)
+               .prop("expect_player_stops", expectStopsArg, false).build(),
          json -> this.writeBlockData(json)));
       tools.add(new Tool("rotate_palette", "Rotate explicit state properties using Minecraft block code.",
          Schema.object().prop("rotation", rotationArg, true).prop("palette", new JsonObject(), true).build(),
@@ -1302,6 +1324,7 @@ public final class BuilderTools {
          }
 
          java.util.function.Function<Map<BlockPos, String>, BuildQueue.Job> commit = contents -> {
+            requireNotStopped(args);
             if (level() != level) {
                throw new ToolException("Nothing was built: the player changed dimension or world while the build was being prepared.");
             }
@@ -1392,7 +1415,15 @@ public final class BuilderTools {
       return rise;
    }
 
+   /** A build sent in parts must not go on after the player stopped or undid one, also when that was between two parts. */
+   static void requireNotStopped(Args args) {
+      if (args.has("expect_player_stops") && args.integer("expect_player_stops", 0) != BuildQueue.playerStops()) {
+         throw new ToolException("Nothing was sent: the build was " + PlayerControls.BY_PLAYER + " (cancel or undo). Ask the user before going on.");
+      }
+   }
+
    static void requireWorld(Args args, ClientLevel level) {
+      requireNotStopped(args);
       if (args.has("expect_world") && !args.string("expect_world").equals(worldKey(level))) {
          throw new ToolException("Nothing was sent: this belongs to " + args.string("expect_world") + " but the player is now in "
             + worldKey(level) + ". Go back there first.");
@@ -2178,10 +2209,22 @@ public final class BuilderTools {
       long started = System.currentTimeMillis();
       long deadline = started + wait * 1000L;
 
+      Integer wanted = args.has("job_id") ? args.integer("job_id", 0) : null;
+      Supplier<JsonObject> look = () -> {
+         JsonObject o = BuildQueue.status();
+         JsonObject job = wanted == null ? null : BuildQueue.statusOf(wanted);
+         if (job != null) {
+            o.add("job", job);
+         }
+
+         return o;
+      };
       JsonObject status;
-      for (status = onClient(BuildQueue::status);
-         System.currentTimeMillis() < deadline && (!status.get("current").isJsonNull() || status.get("queued_jobs").getAsInt() > 0);
-         status = onClient(BuildQueue::status)
+      for (status = onClient(look);
+         System.currentTimeMillis() < deadline && (wanted != null
+            ? status.has("job") && status.getAsJsonObject("job").get("state").getAsString().equals("running")
+            : !status.get("current").isJsonNull() || status.get("queued_jobs").getAsInt() > 0);
+         status = onClient(look)
       ) {
          if (status.has("paused") && onClient(BuildQueue::pausedMillis) >= PAUSE_NOTICED_MILLIS
             && System.currentTimeMillis() >= Math.min(deadline, started + PAUSE_WAIT_MILLIS)) {
@@ -2348,13 +2391,13 @@ public final class BuilderTools {
       } else {
          UndoHistory.Entry entry = this.undo.find(id);
          if (entry == null) {
-            throw new ToolException("Nothing was undone: there is no undo entry " + id + ". Use list=true.");
+            throw new ToolException("Nothing was undone: there is no undo entry " + id + ". Use list=true.", "gone");
          }
 
          List<UndoHistory.Entry> newer = this.undo.newerTouching(entry);
          if (!newer.isEmpty()) {
             throw new ToolException("Nothing was undone: newer entries changed some of the same blocks and have to be undone first: "
-               + newer.stream().map(e -> e.id() + " (" + e.label() + ")").toList());
+               + newer.stream().map(e -> e.id() + " (" + e.label() + ")").toList(), "newer", entry.label());
          }
 
          entries = List.of(entry);

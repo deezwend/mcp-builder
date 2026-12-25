@@ -777,8 +777,43 @@ def job_finished(obj: dict) -> bool:
     return isinstance(obj, dict) and obj.get("state") in ("done", "cancelled") and obj.get("current") is None
 
 
-def wait_job(wait_seconds: int, cancel: bool = False) -> dict:
+def job_outcome(st: dict, job_id):
+    """What became of this one job. The newest finished job may be another one, e.g. the player's undo of ours."""
+    current, last = st.get("current"), st.get("last_finished")
+    if job_id is None:  # nothing to tell jobs apart by
+        return current or last or st
+    for job in (st.get("job"), current, last):
+        if isinstance(job, dict) and job.get("job_id") == job_id:
+            return job
+    if isinstance(current, dict) and int(current.get("job_id") or 0) < int(job_id):
+        return {**current, "state": "running", "job_id": job_id}  # ours still waits behind it
+    return {"state": "unknown: another job ran after it, so how this one ended cannot be told", "job_id": job_id}
+
+
+def job_stopped(state) -> bool:
+    """The job did not reach its end, or nobody knows: nothing may be built on top of it."""
+    return str(state or "").startswith(("cancelled", "unknown"))
+
+
+def undo_problem(job: dict) -> str:
+    """Why an undo job cannot be called undone, or an empty string when the world was checked and is right."""
+    state = str(job.get("state") or "?")
+    if state != "done":
+        return "paused by the player" if is_paused(job) else state
+    check = job.get("placed_check") or {}
+    if check.get("wrong"):
+        return f"{check['wrong']} block(s) are not back as they were"
+    if check.get("unloaded"):
+        return f"{check['unloaded']} block(s) could not be checked, their chunks are not loaded"
+    if not check and job.get("failed"):
+        return f"{job['failed']} command(s) failed"
+    return ""
+
+
+def wait_job(wait_seconds: int, cancel: bool = False, job_id=None) -> dict:
     args = {"wait_seconds": max(0, min(int(wait_seconds), 100))}
+    if job_id is not None:
+        args["job_id"] = job_id  # older mods ignore it
     if cancel:
         args["cancel"] = True
     return mod_tool("build_status", args, timeout=max(30, args["wait_seconds"] + 30))
@@ -924,14 +959,11 @@ def finish_build(initial, wait_seconds: int) -> str:
     if isinstance(initial, dict) and initial.get("dry_run"):
         return format_dry_run(initial)
     if isinstance(initial, dict) and initial.get("state") == "running":
-        st = wait_job(wait_seconds)
-        if st.get("current") is not None:
-            return summarize_job(st["current"]) + ("\n  (still running, but paused)" if is_paused(st)
-                                                   else "\n  (still running; call job to wait more)")
-        last = st.get("last_finished")
-        if last:
-            return summarize_job(last)
-        return summarize_job(st)
+        job = job_outcome(wait_job(wait_seconds, job_id=initial.get("job_id")), initial.get("job_id"))
+        if job.get("state") == "running":
+            return summarize_job(job) + ("\n  (still running, but paused)" if is_paused(job)
+                                         else "\n  (still running; call job to wait more)")
+        return summarize_job(job)
     return summarize_job(initial)
 
 
@@ -1186,6 +1218,17 @@ def _save_build_state(bp, origin, rotation, extra, tile: int, chunk: int, world)
     (STATE_DIR / "last_build.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
 
 
+def stopped_text(tile: int, tiles: int, state: str) -> str:
+    if STOPPED_BY_PLAYER in state:
+        advice = ("The player did this on purpose: ask the user before you go on. They may also have undone a tile with F10; "
+                  "build(resume=true) continues from this tile and does not put an undone one back.")
+    elif state.startswith("unknown"):
+        advice = "Look at the area with verify and ask the user before you go on; build(resume=true) sends this tile again."
+    else:
+        advice = "When the cause is gone, build(resume=true) continues from this tile."
+    return f"STOPPED at tile {tile + 1}/{tiles}: {state}\nNo further tiles were sent. {advice}"
+
+
 def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: int, extra_args: dict | None = None,
                 start: int = 0, world: str | None = None):
     """Place a blueprint in tiles; returns (summary text, done bool).
@@ -1205,6 +1248,7 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
         "seats": [], "incomplete_parts": [], "support_issues": [], "issue_sigs": set(),
     }
     extra = {k: v for k, v in (extra_args or {}).items() if k not in ("origin", "rotation", "expect_world")}
+    player_stops = None  # how often the player had pressed cancel or undo when the first tile was queued
     for n in range(start, len(tiles)):
         dy, dz, layers = tiles[n]
         rdx, rdy, rdz = _rotate_offset(0, dy, dz, rotation)
@@ -1217,19 +1261,20 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
         args.update(extra)
         if world:
             args["expect_world"] = world
+        if player_stops is not None:
+            args["expect_player_stops"] = player_stops
         remaining = max(1, int(deadline - time.time()))
         try:
             res = mod_tool("place_blueprint", args, timeout=130)
         except ModError as exc:
             _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
+            if STOPPED_BY_PLAYER in str(exc):
+                return stopped_text(n, len(tiles), "stopped by the player between two tiles"), False
             raise ModError(f"{exc}\nStopped at tile {n + 1}/{len(tiles)}; the tiles before it were sent. "
                            "Fix the cause, then build(resume=true) continues from this tile.") from exc
         if isinstance(res, dict) and res.get("state") == "running":
-            st = wait_job(min(remaining, 30))
-            if st.get("current") is not None:
-                res = st["current"]
-            elif st.get("last_finished") is not None:
-                res = st["last_finished"]
+            job_id = res.get("job_id")
+            res = job_outcome(wait_job(min(remaining, 30), job_id=job_id), job_id)
         if isinstance(res, dict):
             world = world or res.get("world")
             total_cells += int(res.get("blocks_to_change") or 0)
@@ -1244,15 +1289,11 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
                 placed[key] = (placed.get(key, []) + (check.get(key) or []))[:12]
             _merge_tile_report(acc, res)
             state = str(res.get("state") or "")
-            if state.startswith("cancelled"):
+            if player_stops is None:
+                player_stops = res.get("player_stops")
+            if job_stopped(state):
                 _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
-                return (
-                    f"STOPPED at tile {n + 1}/{len(tiles)}: {state}\n"
-                    "No further tiles were sent. "
-                    + ("The player did this on purpose: ask the user before you go on. build(resume=true) would continue "
-                       "from this tile." if STOPPED_BY_PLAYER in state
-                       else "When the cause is gone, build(resume=true) continues from this tile.")
-                ), False
+                return stopped_text(n, len(tiles), state), False
             if state == "running":
                 _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
                 return (
@@ -1834,8 +1875,7 @@ def t_move(args):
 def finished_job(res, wait_seconds: int):
     """The final status of a job that may still have been running when the mod answered."""
     if isinstance(res, dict) and res.get("state") == "running":
-        st = wait_job(wait_seconds)
-        return st.get("current") or st.get("last_finished") or st
+        return job_outcome(wait_job(wait_seconds, job_id=res.get("job_id")), res.get("job_id"))
     return res
 
 
@@ -1920,7 +1960,7 @@ def t_build(args):
         res = mod_tool("place_blueprint", payload, timeout=130)
         text = finish_build(res, wait_seconds)
         mark_mutation()
-        if "cancelled" not in text.splitlines()[0]:
+        if not text.startswith(("state=cancelled", "state=unknown")):
             text += write_blueprint_data(bp, origin, rotation, res.get("world") if isinstance(res, dict) else None, args)
         if args.get("walk"):
             text += ("\nwalk not checked yet: the build is still running." if "still running" in text
@@ -2292,16 +2332,32 @@ def t_verify(args):
             if not is_air(exp) or kind == "extra"
         ]
         fixed = 0
+        player_stops = None
         deadline = time.time() + int_arg(args, "wait_seconds", 30, 0, 75)
         for i in range(0, len(fixes), chunk):
             batch = fixes[i:i + chunk]
-            res = mod_tool("place_blocks", {"blocks": batch}, timeout=130)
+            payload = {"blocks": batch}
+            if player_stops is not None:
+                payload["expect_player_stops"] = player_stops
+            try:
+                res = mod_tool("place_blocks", payload, timeout=130)
+            except ModError as exc:
+                if STOPPED_BY_PLAYER not in str(exc):
+                    raise
+                res = {"state": "cancelled: stopped by the player"}
+            res = res if isinstance(res, dict) else {}
+            if res.get("state") == "running":
+                job_id = res.get("job_id")
+                res = job_outcome(wait_job(min(25, max(1, int(deadline - time.time()))), job_id=job_id), job_id)
+            if player_stops is None:
+                player_stops = res.get("player_stops")
+            if job_stopped(res.get("state")):
+                lines.append(f"fix: STOPPED after {fixed}/{len(fixes)} blocks: {res['state']}. Ask the user before you go on.")
+                break
             fixed += len(batch)
-            if isinstance(res, dict) and res.get("state") == "running":
-                st = wait_job(min(25, max(1, int(deadline - time.time()))))
-                if st.get("current") is not None:
-                    lines.append(f"fix: {fixed}/{len(fixes)} blocks sent, " + waiting_hint(st, "build still running (job)."))
-                    break
+            if res.get("state") == "running":
+                lines.append(f"fix: {fixed}/{len(fixes)} blocks sent, " + waiting_hint(res, "build still running (job)."))
+                break
             if time.time() >= deadline:
                 lines.append(f"fix: {fixed}/{len(fixes)} blocks sent (time budget).")
                 break
@@ -2333,12 +2389,12 @@ def t_undo(args):
     res = mod_tool("undo", payload, timeout=130)
     mark_mutation()
     undone = (res or {}).get("undone") or []
-    finished = [u for u in undone if u.get("state") == "done"]
-    lines = [f"undone: {len(finished)} operation(s)"]
-    if len(finished) < len(undone):
-        lines.append(f"NOT undone yet: {len(undone) - len(finished)} operation(s), still running, paused or cancelled:")
-    for u in undone:
-        lines.append("  " + summarize_job(u).replace("\n", "\n  "))
+    problems = [undo_problem(u) for u in undone]
+    lines = [f"undone: {problems.count('')} operation(s)"]
+    if any(problems):
+        lines.append(f"NOT completely undone: {len(undone) - problems.count('')} operation(s)")
+    for u, problem in zip(undone, problems):
+        lines.append("  " + (f"NOT COMPLETE, {problem}: " if problem else "") + summarize_job(u).replace("\n", "\n  "))
     hist = (res or {}).get("remaining_history") or []
     lines.append(f"remaining history: {len(hist)}")
     return "\n".join(lines)
