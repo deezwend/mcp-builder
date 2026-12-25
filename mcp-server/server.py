@@ -54,7 +54,7 @@ import circulation
 import organic
 
 SERVER_NAME = "mcpbuilder-hermes"
-SERVER_VERSION = "2.1.0"
+SERVER_VERSION = "2.2.0"
 PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PORT = 25590
 
@@ -106,6 +106,11 @@ Prefer the intent tools for tricky geometry, texture, symmetry, landscape and au
   * Check `check_interior` / `audit_build` `enrichment_opportunities` before delivery and fulfil relevant hints while keeping
     entity counts balanced and FPS-friendly. Never write raw summon NBT by hand.
 - views: look at a finished build from all sides, or at a room from its four corners, in one call.
+
+The player can pause, cancel and undo builds with keys in the game (mod 0.14.0). "PAUSED BY THE PLAYER" is neither a hang
+nor an error: do not cancel, resend or start other builds; tell the user and wait. After "stopped by the player" ask what
+they want before building on. In a build of several calls `announce` tells the players in the game what is happening:
+progress with a stage name at each step, 100 when everything is done, a message only at real milestones.
 
 A finished build is compared with the world (mod 0.10.0): "NOT FINISHED: n blocks are not as planned" means the
 build is not done, whatever the command count says.
@@ -697,6 +702,24 @@ def format_placed(check: dict) -> list[str]:
     return lines
 
 
+PAUSED_TEXT = (
+    "PAUSED BY THE PLAYER in the game. This is not a hang, a timeout or an error, and nothing is lost. Do not cancel it, "
+    "send it again or start other builds. Tell the user the build is paused and that F8 or /mcpbuilder resume continues "
+    "it; when they have resumed, call job to wait for it."
+)
+STOPPED_BY_PLAYER = "stopped by the player"
+
+
+def is_paused(obj) -> bool:
+    """Whether a job or a build_status answer says that the player holds the builds back (mod 0.14.0+)."""
+    return isinstance(obj, dict) and bool(obj.get("paused") or (obj.get("current") or {}).get("paused"))
+
+
+def waiting_hint(obj, otherwise: str) -> str:
+    """What to say about a build that is still running: the player's pause, or the usual advice."""
+    return PAUSED_TEXT if is_paused(obj) else otherwise
+
+
 def summarize_job(obj: dict) -> str:
     if not isinstance(obj, dict):
         return str(obj)
@@ -713,7 +736,12 @@ def summarize_job(obj: dict) -> str:
     if obj.get("seconds") is not None:
         bits.append(f"{obj['seconds']}s")
     lines = [" ".join(bits)]
-    for key in ("blocks_to_change", "commands", "already_correct",
+    if is_paused(obj):
+        lines.append(f"  {PAUSED_TEXT}")
+    if STOPPED_BY_PLAYER in str(state):
+        lines.append("  The player stopped this build on purpose. Blocks already sent stay. Do not send it again; ask the "
+                     "user what they want instead.")
+    for key in ("blocks_to_change", "commands", "cinematic", "already_correct",
                 "skipped_by_replace_filter", "skipped_unloaded_or_out_of_world",
                 "auto_added_parts", "neighbour_updates", "protected_zone", "undo_id",
                 "kept_changed_blocks", "removing_entities"):
@@ -740,7 +768,7 @@ def summarize_job(obj: dict) -> str:
         lines.append(format_issues(obj["support_issues"]))
     if obj.get("note"):
         lines.append(f"  note: {obj['note']}")
-    if obj.get("hint"):
+    if obj.get("hint") and not is_paused(obj):
         lines.append(f"  hint: {obj['hint']}")
     return "\n".join(lines)
 
@@ -898,7 +926,8 @@ def finish_build(initial, wait_seconds: int) -> str:
     if isinstance(initial, dict) and initial.get("state") == "running":
         st = wait_job(wait_seconds)
         if st.get("current") is not None:
-            return summarize_job(st["current"]) + "\n  (still running; call job to wait more)"
+            return summarize_job(st["current"]) + ("\n  (still running, but paused)" if is_paused(st)
+                                                   else "\n  (still running; call job to wait more)")
         last = st.get("last_finished")
         if last:
             return summarize_job(last)
@@ -1219,15 +1248,19 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
                 _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
                 return (
                     f"STOPPED at tile {n + 1}/{len(tiles)}: {state}\n"
-                    "No further tiles were sent. When the cause is gone, build(resume=true) continues from this tile."
+                    "No further tiles were sent. "
+                    + ("The player did this on purpose: ask the user before you go on. build(resume=true) would continue "
+                       "from this tile." if STOPPED_BY_PLAYER in state
+                       else "When the cause is gone, build(resume=true) continues from this tile.")
                 ), False
             if state == "running":
                 _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
                 return (
                     f"partial: placed {n + 1}/{len(tiles)} tiles, ~{total_cells} blocks planned, "
                     f"commands sent {commands}, succeeded {succeeded}, failed {failed}\n"
-                    "The build is still running. Call job to wait, then build(resume=true) "
-                    "to send the remaining tiles."
+                    + waiting_hint(res, "The build is still running. Call job to wait, then build(resume=true) "
+                                        "to send the remaining tiles.")
+                    + (" Then build(resume=true) sends the remaining tiles." if is_paused(res) else "")
                 ), False
         if time.time() >= deadline and n + 1 < len(tiles):
             _save_build_state(bp, origin, rotation, extra, n + 1, max_cells, world)
@@ -1820,7 +1853,7 @@ def t_build(args):
         state = json.loads(path.read_text(encoding="utf-8"))
         st = wait_job(min(wait_seconds, 30))
         if st.get("current") is not None or st.get("queued_jobs"):
-            return "the previous tile is still being sent; call job to wait for it, then build(resume=true)."
+            return waiting_hint(st, "the previous tile is still being sent; call job to wait for it, then build(resume=true).")
         bp = state["blueprint"]
         # State files from before 1.8.0 have no chunk size; they were cut with the default one.
         chunk = int(state.get("chunk") or min(int(load_mod_config().get("maxBlocksPerCall") or 100000), 6000))
@@ -2267,7 +2300,7 @@ def t_verify(args):
             if isinstance(res, dict) and res.get("state") == "running":
                 st = wait_job(min(25, max(1, int(deadline - time.time()))))
                 if st.get("current") is not None:
-                    lines.append(f"fix: {fixed}/{len(fixes)} blocks sent, build still running (job).")
+                    lines.append(f"fix: {fixed}/{len(fixes)} blocks sent, " + waiting_hint(st, "build still running (job)."))
                     break
             if time.time() >= deadline:
                 lines.append(f"fix: {fixed}/{len(fixes)} blocks sent (time budget).")
@@ -2300,7 +2333,10 @@ def t_undo(args):
     res = mod_tool("undo", payload, timeout=130)
     mark_mutation()
     undone = (res or {}).get("undone") or []
-    lines = [f"undone: {len(undone)} operation(s)"]
+    finished = [u for u in undone if u.get("state") == "done"]
+    lines = [f"undone: {len(finished)} operation(s)"]
+    if len(finished) < len(undone):
+        lines.append(f"NOT undone yet: {len(undone) - len(finished)} operation(s), still running, paused or cancelled:")
     for u in undone:
         lines.append("  " + summarize_job(u).replace("\n", "\n  "))
     hist = (res or {}).get("remaining_history") or []
@@ -2343,11 +2379,33 @@ def t_job(args):
         return f"cancelled {st.get('cancelled_jobs', 0)} job(s)\n{st.get('note', '')}".strip()
     cur = st.get("current")
     if cur:
-        return "running:\n" + summarize_job(cur) + "\n(queued: %s)" % st.get("queued_jobs", 0)
+        return ("paused:\n" if is_paused(st) else "running:\n") + summarize_job(cur) + "\n(queued: %s)" % st.get("queued_jobs", 0)
     last = st.get("last_finished")
     if last:
         return "idle; last finished:\n" + summarize_job(last)
     return "idle; no build has run yet."
+
+
+def t_announce(args):
+    if not _mod_has("broadcast_status"):
+        raise ToolInput("announce needs MCP Builder mod 0.14.0 or newer, and the running game has an older one. "
+                        "Nothing was shown.")
+    payload = {}
+    for key in ("message", "stage", "speaker", "tone"):
+        if args.get(key) not in (None, ""):
+            payload[key] = str(args[key])
+    if args.get("progress") is not None:
+        payload["progress"] = int_arg(args, "progress", 0, 0, 100)
+    for key in ("clear", "bossbar", "sound"):
+        if args.get(key) is not None:
+            payload[key] = bool_arg(args, key, False)
+    if not (payload.keys() & {"message", "stage", "progress", "bossbar"} or payload.get("clear") or payload.get("sound")):
+        raise ToolInput("Give message, progress, stage, bossbar, sound or clear.")
+    res = mod_tool("broadcast_status", payload, timeout=30)
+    if not isinstance(res, dict):
+        return str(res)
+    text = "announced; seen by " + str(res.pop("seen_by", "?"))
+    return "\n".join([text] + [f"  {key}: {value}" for key, value in res.items()])
 
 
 # --------------------------------------------------------------------------- #
@@ -3172,6 +3230,26 @@ TOOLS += [
     },
 ]
 
+TOOLS.append({
+    "name": "announce",
+    "description": "Tell the players in the game about the build: a chat message to everybody, and progress (0-100) with a "
+                   "stage name on the action bar. Write in the players' language. Several build calls in a row count as one "
+                   "build: report progress at each step and 100 when all of it is done, which ends the session and posts "
+                   "one summary with block count and duration. Never announce success before the build was verified. "
+                   "Announcements share the build's command rate, so use few messages. Only the player sees them when "
+                   "broadcasting is off or not permitted.",
+    "inputSchema": _schema({
+        "message": {"type": "string", "description": "Chat line for all players; long texts are split, at most 4 lines."},
+        "progress": {"type": "integer", "minimum": 0, "maximum": 100, "description": "How far the whole build is."},
+        "stage": {"type": "string", "description": "What is being done now, e.g. 'Çatı örülüyor'."},
+        "tone": {"type": "string", "enum": ["info", "success", "warning", "error"], "default": "info"},
+        "speaker": {"type": "string", "description": "Name in front of the message, e.g. your own. Default: the player's setting."},
+        "clear": {"type": "boolean", "description": "Take progress and boss bar off the screen."},
+        "bossbar": {"type": "boolean", "description": "Show or hide a boss bar for this build. Only when the user asks for one."},
+        "sound": {"type": "boolean", "default": False, "description": "Play a sound that fits the tone."},
+    }),
+    "handler": t_announce,
+})
 TOOLS.extend(diagnostics.tools(sys.modules[__name__]))
 for _module in (display_geometry, room_tools, full_verify, camera_tools, farm_tools, fluid_tools,
                 traversal_tools, telemetry_tools):

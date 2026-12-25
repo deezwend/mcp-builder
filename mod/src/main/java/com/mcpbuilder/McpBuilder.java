@@ -2,6 +2,8 @@ package com.mcpbuilder;
 
 import com.mcpbuilder.client.BuildQueue;
 import com.mcpbuilder.client.CleanCapture;
+import com.mcpbuilder.client.ConfigScreens;
+import com.mcpbuilder.client.LiveFeatures;
 import com.mcpbuilder.mcp.McpHttpServer;
 import com.mcpbuilder.tools.BuilderTools;
 import com.mojang.logging.LogUtils;
@@ -22,6 +24,8 @@ public class McpBuilder {
 
    public McpBuilder(IEventBus modEventBus, ModContainer modContainer) {
       modContainer.registerConfig(Type.STARTUP, Config.SPEC);
+      ConfigScreens.register(modContainer);
+      LiveFeatures.register(modEventBus);
       modEventBus.addListener(this::onClientSetup);
       NeoForge.EVENT_BUS.addListener(com.mcpbuilder.tools.Diagnostics::tick);
       NeoForge.EVENT_BUS.addListener(com.mcpbuilder.client.TraversalDriver::tick);

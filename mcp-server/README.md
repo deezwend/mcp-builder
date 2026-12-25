@@ -2,9 +2,9 @@
 
 Minecraft "MCP Builder" modu (NeoForge 26.3) için Hermes Agent MCP köprüsü.
 
-## Köprü 2.1.0 ve mod 0.12.0
+## Köprü 2.2.0 ve mod 0.14.0
 
-Köprü 86 araç sunar. Bunlardan bazıları modun 41 yerel aracından birkaçını birlikte kullanır.
+Köprü 87 araç sunar. Bunlardan bazıları modun 42 yerel aracından birkaçını birlikte kullanır.
 Modu güncelledikten sonra Minecraft'ı ve köprüyü yeniden başlatın. Kamera, hareket,
 geri alma önizlemesi ve telemetri için yeni mod gerekir.
 
@@ -33,6 +33,38 @@ Uzak sunucudan ölçüm için uyumlu NeoForge sunucusunda mod, sunucu ayarında 
 Hermes Agent  ──stdio(MCP)──▶  server.py  ──HTTP JSON-RPC──▶  127.0.0.1:25590/mcp
                                                               (MCP Builder modu, oyun içinde)
 ```
+
+## Oyun içi kontroller ve canlı yayın (mod 0.14.0)
+
+| Tuş | Ne yapar |
+| --- | --- |
+| F8 | Yapımı duraklatır, yeniden basınca sürdürür. Süren yapım yoksa hiçbir şey yapmaz, bunu söyler. |
+| F9 | Tüm yapım işlerini iptal eder. Konmuş bloklar yerinde kalır. |
+| F10 | Son yapımı geri alır. 5 saniye içinde ikinci basış ister. Yapım sürerken ikinci basış önce hepsini durdurur, sonra geri alır. |
+
+Tuşlar Seçenekler > Kontroller altında değişir. Aynı işler komutla da yapılır:
+
+```
+/mcpbuilder status | pause | resume | cancel | undo
+/mcpbuilder speed <1-50>
+/mcpbuilder sounds|particles|bossbar|broadcast|summary|preview|cinematic on|off
+/mcpbuilder preview clear
+```
+
+Bütün ayarlar Modlar > MCP Builder > Yapılandır ekranında da vardır ve kalıcıdır.
+
+- **Yayın:** İlerleme action bar'da görünür. Art arda gelen çağrılar tek yapım sayılır; `sessionIdleSeconds` (30 sn) boyunca
+  yeni iş gelmezse ya da `announce(progress=100)` denince bir kez özet yazılır. Eksik blok varsa özet "tamamlandı" demez,
+  eksik sayısını verir. Ses ve parçacık yalnız gerçekten tamamlanan yapımda çalışır.
+- **`announce`:** `message`, `progress` (0-100), `stage`, `tone` (info/success/warning/error), `speaker`, `clear`, `bossbar`, `sound`.
+  Yayın kapalıysa ya da sunucu izin vermiyorsa mesajı yalnız oyuncu görür; araç bunu söyler.
+- **Hız sınırı:** Yayın komutları `commandsPerTick` sınırının içindedir. Bir yayın komutu bir blok komutunun yerini alır,
+  yapım sürerken en çok 10 tick'te bir gider. Eskiyen ilerleme gönderilmez.
+- **Duraklatma:** Oyuncu duraklatınca köprü "PAUSED BY THE PLAYER" der. Yapay zekâ işi iptal etmemeli, yeniden göndermemelidir.
+- **Önizleme:** `dry_run` alanı `previewSeconds` boyunca, süren yapımın alanı iş bitene kadar çerçeveyle gösterilir. Yalnız sen görürsün.
+- **Sinematik mod:** Yapı kat kat yükselir, sonuç bloğu bloğuna aynıdır. Yalnız sırası sonucu değiştirmeyen düz bloklar
+  yer değiştirir. Akışkan, düşen blok ya da redstone içeren işler olağan sırayla gider; sonuçtaki `cinematic` satırı nedenini yazar.
+  `commandsPerTick` üst sınır olarak kalır, `cinematicLayerTicks` her katın en az ne kadar gösterileceğidir.
 
 ## Neden köprü?
 
@@ -78,6 +110,7 @@ Bağımlılık yok — sadece Python 3.9+ standart kütüphanesi.
 | `undo` | Son işlemleri geri alır; `list=true` geçmişi gösterir |
 | `command` | Oyuncu olarak komut çalıştırır, chat geri bildirimini döner; yıkıcı komutlar `allow_dangerous` ister |
 | `job` | Çalışan build'in ilerlemesi; `cancel=true` iptal eder |
+| `announce` | Oyunculara mesaj, ilerleme çubuğu, isteğe bağlı boss bar ve ses (mod 0.14.0) |
 
 ## Mod 0.4.0 ile gelenler
 
@@ -304,6 +337,7 @@ smoke_test.py      canlı oyunla uçtan uca test (inşa + undo)
 | 401 | Mod config'inde `authToken` var; `MCPBUILDER_TOKEN` aynı değere ayarla. |
 | "The server does not let this player use /setblock" | OP yetkisi veya singleplayer'da cheats gerekli. |
 | "outside the loaded area" | Chunk yüklü değil; oyuncuyu yaklaştır veya render distance artır. |
+| "PAUSED BY THE PLAYER" | Oyuncu F8 ile duraklattı; hata değildir. F8 veya `/mcpbuilder resume` sürdürür. |
 | `state=running` | `job(wait_seconds=...)` ile bekle; hâlâ sürüyorsa `job` tekrar. |
 | succeeded=0, "sendCommandFeedback may be off" | Sunucu geri bildirimi kapalı; `scan` ile doğrula. |
 | Build aniden "cancelled: left the world" | Oyuncu dünyadan çıktı; mod kuyruğu iptal eder. |

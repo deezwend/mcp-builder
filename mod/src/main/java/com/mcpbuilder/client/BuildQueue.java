@@ -4,10 +4,17 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcpbuilder.Config;
+import com.mcpbuilder.McpBuilder;
+import com.mcpbuilder.live.Box;
+import com.mcpbuilder.live.BuildSession;
+import com.mcpbuilder.live.CinematicOrder;
+import com.mcpbuilder.live.PauseGate;
+import com.mcpbuilder.live.ShowQueue;
 import com.mcpbuilder.mcp.ToolException;
 import com.mcpbuilder.world.CommandGuard;
 import com.mcpbuilder.world.PlacementCheck;
 import com.mcpbuilder.world.WorldView;
+import java.util.HashMap;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
@@ -37,6 +44,19 @@ public final class BuildQueue {
    private static int nextId = 1;
    private static final List<List<String>> captures = new CopyOnWriteArrayList<>();
    private static final List<DeferredAction> deferred = new ArrayList<>();
+   private static final PauseGate pause = new PauseGate();
+   private static final List<Listener> listeners = new CopyOnWriteArrayList<>();
+   private static long tick;
+
+   /** Told about every job that ended, on the client thread. */
+   public interface Listener {
+      /** @param check how the world compares with the plan, or null when it was not compared */
+      void finished(Job job, boolean cancelled, PlacementCheck.Result check, Map<BlockPos, BlockState> wrong);
+   }
+
+   public static void listen(Listener listener) {
+      listeners.add(listener);
+   }
 
    private BuildQueue() {
    }
@@ -49,6 +69,12 @@ public final class BuildQueue {
     * @param expected the blocks that should stand in the world afterwards, compared with it before the job reports done
     */
    public static BuildQueue.Job enqueue(String label, List<String> commands, JsonObject plan, Map<BlockPos, BlockState> expected) {
+      return enqueue(label, commands, plan, expected, expected == null ? BuildSession.Kind.OTHER : BuildSession.Kind.BUILD, null);
+   }
+
+   /** @param rise the same commands arranged to rise layer by layer, or null to send them as fast as allowed */
+   public static BuildQueue.Job enqueue(String label, List<String> commands, JsonObject plan, Map<BlockPos, BlockState> expected,
+                                        BuildSession.Kind kind, CinematicOrder.Result rise) {
       for (String command : commands) {
          String refused = CommandGuard.refusal(command);
          if (refused != null) {
@@ -56,8 +82,14 @@ public final class BuildQueue {
          }
       }
 
-      BuildQueue.Job job = new BuildQueue.Job(nextId++, label, commands, plan);
+      BuildQueue.Job job = new BuildQueue.Job(nextId++, label, commands, plan, kind);
+      if (rise != null) {
+         job.layerStarts = rise.layerStarts();
+         job.ticksPerLayer = rise.ticksPerLayer(Config.CINEMATIC_LAYER_TICKS.getAsInt());
+      }
+
       job.expected = expected == null || expected.isEmpty() ? null : expected;
+      job.box = box(job.expected);
       if (commands.isEmpty()) {
          job.done.complete(job.status("done"));
          last = job;
@@ -70,25 +102,123 @@ public final class BuildQueue {
 
    public static JsonObject status() {
       JsonObject o = new JsonObject();
-      o.add("current", current == null ? null : current.status("running"));
-      o.addProperty("queued_jobs", queue.size());
+      // Between two jobs the next one counts as running, so that nobody takes the queue for finished.
+      BuildQueue.Job running = current != null ? current : queue.peek();
+      JsonObject job = running == null ? null : running.status("running");
+      if (job != null && pause.paused()) {
+         job.addProperty("paused", true);
+      }
+
+      o.add("current", job);
+      o.addProperty("queued_jobs", current != null || queue.isEmpty() ? queue.size() : queue.size() - 1);
+      if (pause.paused()) {
+         o.addProperty("paused", true);
+         o.addProperty("paused_seconds", pausedMillis() / 1000);
+      }
+
       o.add("last_finished", last == null ? null : (JsonElement)last.done.getNow(null));
       return o;
    }
 
    public static int cancelAll(String reason) {
-      int n = queue.size() + (current == null ? 0 : 1);
+      List<BuildQueue.Job> stopped = new ArrayList<>();
       if (current != null) {
-         current.done.complete(current.status("cancelled: " + reason));
+         stopped.add(current);
+      }
+
+      stopped.addAll(queue);
+      queue.clear();
+      pause.clear();
+      if (current != null) {
          last = current;
          current = null;
       }
 
-      for (BuildQueue.Job j : queue) {
-         j.done.complete(j.status("cancelled: " + reason));
+      // The newest first: whoever puts an undo entry back finds the history in its old order.
+      for (int i = stopped.size() - 1; i >= 0; i--) {
+         finish(stopped.get(i), "cancelled: " + reason, null, Map.of());
       }
 
-      queue.clear();
+      return stopped.size();
+   }
+
+   private static void finish(BuildQueue.Job job, String state, PlacementCheck.Result check, Map<BlockPos, BlockState> wrong) {
+      for (Listener listener : listeners) {
+         try {
+            listener.finished(job, state.startsWith("cancelled"), check, wrong);
+         } catch (RuntimeException e) {
+            // Announcing a build must never be able to spoil it.
+            McpBuilder.LOGGER.error("After job {}", job.label, e);
+         }
+      }
+
+      job.done.complete(job.status(state));
+   }
+
+   private static Box box(Map<BlockPos, BlockState> cells) {
+      if (cells == null) {
+         return null;
+      }
+
+      int[] b = {Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
+      for (BlockPos p : cells.keySet()) {
+         b[0] = Math.min(b[0], p.getX());
+         b[1] = Math.min(b[1], p.getY());
+         b[2] = Math.min(b[2], p.getZ());
+         b[3] = Math.max(b[3], p.getX());
+         b[4] = Math.max(b[4], p.getY());
+         b[5] = Math.max(b[5], p.getZ());
+      }
+
+      return new Box(b[0], b[1], b[2], b[3], b[4], b[5]);
+   }
+
+   /** Something is being sent, checked or waits for its turn. */
+   public static boolean busy() {
+      return current != null || !queue.isEmpty();
+   }
+
+   /** Commands are still to be sent, so there is something a pause can hold back. */
+   private static boolean unsent() {
+      return !queue.isEmpty() || current != null && current.sent < current.commands.size();
+   }
+
+   public static PauseGate.Change pause() {
+      return pause.pause(unsent(), java.lang.System.currentTimeMillis());
+   }
+
+   public static PauseGate.Change resume() {
+      return pause.resume();
+   }
+
+   public static PauseGate.Change togglePause() {
+      return pause.toggle(unsent(), java.lang.System.currentTimeMillis());
+   }
+
+   public static boolean paused() {
+      return pause.paused();
+   }
+
+   public static long pausedMillis() {
+      return pause.millis(java.lang.System.currentTimeMillis());
+   }
+
+   /** The running job, or the one that is next. */
+   public static BuildQueue.Job running() {
+      return current != null ? current : queue.peek();
+   }
+
+   public static int queued() {
+      return queue.size();
+   }
+
+   /** All commands of the running and waiting jobs, sent or not. */
+   public static long pendingCommands() {
+      long n = current == null ? 0 : current.commands.size();
+      for (BuildQueue.Job job : queue) {
+         n += job.commands.size();
+      }
+
       return n;
    }
 
@@ -141,6 +271,10 @@ public final class BuildQueue {
             cancelElsewhere(mc.level);
          }
 
+         tick++;
+         boolean held = pause.holds(unsent());
+         // One limit for everything: what is announced this tick is taken from what is built.
+         int shown = LiveShow.send(connection, tick, unsent() && !held);
          if (current == null) {
             current = queue.poll();
             if (current == null) {
@@ -149,20 +283,26 @@ public final class BuildQueue {
          }
 
          if (current.sent < current.commands.size()) {
-            int perTick = Config.COMMANDS_PER_TICK.getAsInt();
+            if (held) {
+               return;
+            }
 
-            for (int i = 0; i < perTick && current.sent < current.commands.size(); i++) {
+            int allowed = ShowQueue.buildAllowance(Config.COMMANDS_PER_TICK.getAsInt(), shown);
+
+            for (int i = 0; i < allowed && current.sent < current.commands.size() && current.layerReached(tick); i++) {
                connection.sendCommand(current.commands.get(current.sent++));
             }
          } else {
             boolean allAnswered = current.succeeded + current.failed + current.noChange >= current.commands.size();
             if ((allAnswered || --current.grace <= 0) && settled(current, mc)) {
-               current.done.complete(current.status("done"));
-               last = current;
+               BuildQueue.Job job = current;
+               last = job;
                current = null;
+               finish(job, "done", job.check, job.wrong);
             }
          }
       } else {
+         pause.clear();
          if (current != null || !queue.isEmpty()) {
             cancelAll("left the world");
          }
@@ -180,29 +320,33 @@ public final class BuildQueue {
          return false;
       }
 
-      PlacementCheck.Result result = PlacementCheck.compare(WorldView.of(mc.level), job.expected);
+      Map<BlockPos, BlockState> wrong = new HashMap<>();
+      PlacementCheck.Result result = PlacementCheck.compare(WorldView.of(mc.level), job.expected, wrong);
       if (result.wrong() > 0 && tick < SETTLE_LIMIT_TICKS) {
          return false;
       }
 
+      job.check = result;
+      job.wrong = wrong;
       job.plan.add("placed_check", result.toJson());
       return true;
    }
 
    private static void cancelElsewhere(Object level) {
       if (current != null && current.level != level) {
-         current.done.complete(current.status(elsewhere(current)));
-         last = current;
+         BuildQueue.Job job = current;
+         last = job;
          current = null;
+         finish(job, elsewhere(job), null, Map.of());
       }
 
       Iterator<BuildQueue.Job> it = queue.iterator();
       while (it.hasNext()) {
          BuildQueue.Job job = it.next();
          if (job.level != level) {
-            job.done.complete(job.status(elsewhere(job)));
             last = job;
             it.remove();
+            finish(job, elsewhere(job), null, Map.of());
          }
       }
    }
@@ -214,6 +358,10 @@ public final class BuildQueue {
 
    public static void onSystemChat(System event) {
       Component message = event.getMessage();
+      if (!event.isOverlay() && LiveShow.isReply(translatable(message), tick)) {
+         event.setCanceled(true);
+         return;
+      }
 
       for (List<String> capture : captures) {
          capture.add(message.getString());
@@ -250,13 +398,18 @@ public final class BuildQueue {
    }
 
    private static String translationKey(Component c) {
+      TranslatableContents t = translatable(c);
+      return t == null ? null : t.getKey();
+   }
+
+   private static TranslatableContents translatable(Component c) {
       if (c.getContents() instanceof TranslatableContents t) {
-         return t.getKey();
+         return t;
       } else {
          for (Component sibling : c.getSiblings()) {
-            String key = translationKey(sibling);
-            if (key != null) {
-               return key;
+            TranslatableContents t = translatable(sibling);
+            if (t != null) {
+               return t;
             }
          }
 
@@ -269,6 +422,7 @@ public final class BuildQueue {
       final String label;
       final List<String> commands;
       final JsonObject plan;
+      final BuildSession.Kind kind;
       /** The client level the job was planned against. */
       final Object level = Minecraft.getInstance().level;
       final CompletableFuture<JsonObject> done = new CompletableFuture<>();
@@ -280,9 +434,18 @@ public final class BuildQueue {
       int grace = 30;
       int settle;
       Map<BlockPos, BlockState> expected;
+      Box box;
+      PlacementCheck.Result check;
+      Map<BlockPos, BlockState> wrong = Map.of();
+      /** Cinematic mode: commands that begin a higher layer, and how long the one below is shown first. */
+      List<Integer> layerStarts = List.of();
+      int ticksPerLayer;
+      private int nextLayer;
+      private long layerSince = -1;
       final List<String> errors = new ArrayList<>();
 
-      Job(int id, String label, List<String> commands, JsonObject plan) {
+      Job(int id, String label, List<String> commands, JsonObject plan, BuildSession.Kind kind) {
+         this.kind = kind;
          this.id = id;
          this.label = label;
          this.commands = commands;
@@ -295,6 +458,44 @@ public final class BuildQueue {
 
       public CompletableFuture<JsonObject> done() {
          return this.done;
+      }
+
+      public String label() {
+         return this.label;
+      }
+
+      public BuildSession.Kind kind() {
+         return this.kind;
+      }
+
+      public JsonObject plan() {
+         return this.plan;
+      }
+
+      public int sent() {
+         return this.sent;
+      }
+
+      public int total() {
+         return this.commands.size();
+      }
+
+      /** Whether the next command may go now, or the layer below is still to be looked at. */
+      private boolean layerReached(long tick) {
+         if (this.layerSince < 0) {
+            this.layerSince = tick;
+         }
+
+         if (this.nextLayer < this.layerStarts.size() && this.sent == this.layerStarts.get(this.nextLayer)) {
+            if (tick - this.layerSince < this.ticksPerLayer) {
+               return false;
+            }
+
+            this.nextLayer++;
+            this.layerSince = tick;
+         }
+
+         return true;
       }
 
       JsonObject status(String state) {

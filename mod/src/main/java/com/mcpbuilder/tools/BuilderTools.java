@@ -7,6 +7,13 @@ import com.mcpbuilder.Config;
 import com.mcpbuilder.client.BuildQueue;
 import com.mcpbuilder.client.CleanCapture;
 import com.mcpbuilder.client.FreeCamera;
+import com.mcpbuilder.client.LiveShow;
+import com.mcpbuilder.client.PreviewFrame;
+import com.mcpbuilder.live.Box;
+import com.mcpbuilder.live.BuildSession;
+import com.mcpbuilder.live.CinematicBlocks;
+import com.mcpbuilder.live.CinematicOrder;
+import com.mcpbuilder.live.ShowCommands;
 import com.mcpbuilder.mcp.McpHttpServer;
 import com.mcpbuilder.mcp.Tool;
 import com.mcpbuilder.mcp.ToolException;
@@ -89,6 +96,12 @@ import net.minecraft.world.phys.HitResult.Type;
 
 public final class BuilderTools {
    private static final int BUILD_WAIT_SECONDS = 100;
+   /** A pause shorter than this is not worth reporting. */
+   private static final long PAUSE_NOTICED_MILLIS = 2000;
+   /** How long build_status waits behind a pause for the player to go on. */
+   private static final long PAUSE_WAIT_MILLIS = 10_000;
+   private static final String PAUSED_HINT = "The PLAYER paused the build in the game. It is not stuck and nothing failed. Do not cancel it, "
+      + "send it again or start other builds: tell the user it is paused and that F8 or /mcpbuilder resume continues it.";
    private static final String INSTRUCTIONS = """
       You are connected to the player's Minecraft (NeoForge 26.3) client and can build in the world they are in,
       including multiplayer servers (Paper/Spigot/vanilla) where the player may use /setblock and /fill.
@@ -176,8 +189,35 @@ public final class BuilderTools {
    private final UndoHistory undo = new UndoHistory(Config.UNDO_HISTORY::getAsInt,
       Minecraft.getInstance().gameDirectory.toPath().resolve("config").resolve("mcpbuilder-undo"));
    private ProtectedAreas protectedAreas;
+   /** For the player's own undo, which does not come through the HTTP server. */
+   private static BuilderTools instance;
 
    private BuilderTools() {
+      instance = this;
+      BuildQueue.listen((job, cancelled, check, wrong) -> {
+         // A job that was stopped before its first command changed nothing. Left in the history, "undo the last build"
+         // would pick it and seem to do nothing.
+         if (cancelled && job.sent() == 0 && job.plan().has("undo_id")) {
+            UndoHistory.Entry entry = this.undo.find(job.plan().get("undo_id").getAsInt());
+            if (entry != null) {
+               this.undo.remove(entry);
+               this.areas().removeByUndo(entry.world(), entry.id());
+            }
+
+            job.plan().remove("undo_id");
+         }
+      });
+   }
+
+   /** What the player's undo would revert, or null when there is nothing. */
+   public static String newestUndo() {
+      List<UndoHistory.Entry> newest = instance == null ? List.of() : instance.undo.peek(1);
+      return newest.isEmpty() ? null : newest.get(0).label() + " #" + newest.get(0).id();
+   }
+
+   /** Starts undoing the newest entry and returns at once; the jobs know how it ends. Not on the client thread. */
+   public static List<BuildQueue.Job> undoNewest() throws Exception {
+      return instance == null ? List.of() : instance.startUndo(1, null, "refuse", false);
    }
 
    public static McpHttpServer.Toolset create() {
@@ -697,6 +737,20 @@ public final class BuilderTools {
          );
       }
 
+      tools.add(new Tool("broadcast_status",
+         "Tell the players about the build: a chat message, progress (0-100) with a stage name on the action bar, optionally a boss bar or "
+            + "a sound. Progress stays on screen until the build session ends; 100 ends it and posts the summary.",
+         Schema.object()
+            .prop("message", Schema.string("Chat line for all players, in their language. Long texts are split, at most 4 lines."), false)
+            .prop("progress", Schema.integer("0-100: how far the whole build is."), false)
+            .prop("stage", Schema.string("What is being done now, e.g. 'roof'."), false)
+            .prop("tone", Schema.enumOf("Colour and sound (default info).", "info", "success", "warning", "error"), false)
+            .prop("speaker", Schema.string("Name in front of the message; the player's setting when omitted."), false)
+            .prop("clear", Schema.bool("Take progress and boss bar off the screen."), false)
+            .prop("bossbar", Schema.bool("Show or hide a boss bar for this build, whatever the player's default is."), false)
+            .prop("sound", Schema.bool("Play a sound that fits the tone (default false)."), false)
+            .build(),
+         json -> broadcastStatus(new Args(json))));
       Diagnostics.register(tools);
       CameraTools.register(tools);
       TelemetryTools.register(tools);
@@ -1214,6 +1268,7 @@ public final class BuilderTools {
 
          if (dryRun) {
             info.addProperty("dry_run", true);
+            showArea(plan.toPlace().keySet());
             if (!containers.isEmpty()) {
                JsonArray list = new JsonArray();
                containers.stream().limit(30).forEach(pos -> list.add(pos.toShortString() + " " + level.getBlockState(pos).typeHolder().getRegisteredName()));
@@ -1253,6 +1308,7 @@ public final class BuilderTools {
 
             Map<BlockPos, BlockState> placed = new HashMap<>();
             Map<BlockPos, String> data = new HashMap<>();
+            CinematicOrder.Result rise = rise(world, plan, info);
             plan.toPlace().forEach((pos, target) -> {
                placed.put(pos, target.state());
                if (plan.previous().get(pos) != target.state()) {
@@ -1277,7 +1333,8 @@ public final class BuilderTools {
                info.addProperty("protected_zone", extra.protect.name);
             }
 
-            return BuildQueue.enqueue(extra.label, plan.commands(), info, placed);
+            return BuildQueue.enqueue(extra.label, rise == null ? plan.commands() : rise.commands(), info, placed,
+               BuildSession.Kind.BUILD, rise);
          };
          return containers.isEmpty()
             ? new Planned(commit.apply(Map.of()), null, null, null)
@@ -1301,6 +1358,38 @@ public final class BuilderTools {
       }
 
       return planned.report();
+   }
+
+   private static void showArea(Set<BlockPos> cells) {
+      Box box = null;
+      for (BlockPos p : cells) {
+         box = new Box(p.getX(), p.getY(), p.getZ(), p.getX(), p.getY(), p.getZ()).union(box);
+      }
+
+      if (box != null) {
+         PreviewFrame.showPlanned(box);
+      }
+   }
+
+   /** The plan arranged for cinematic mode, or null to send it as it is. The agent is told which and why. */
+   private static CinematicOrder.Result rise(WorldView world, CommandPlanner.Plan plan, JsonObject info) {
+      if (!Config.CINEMATIC.getAsBoolean()) {
+         return null;
+      }
+
+      String refusal = CinematicBlocks.refusal(world, plan.toPlace());
+      if (refusal != null) {
+         info.addProperty("cinematic", "sent in the ordinary order: " + refusal);
+         return null;
+      }
+
+      CinematicOrder.Result rise = CinematicOrder.arrange(plan.commands(), box -> {
+         CommandPlanner.Target target = plan.toPlace().get(new BlockPos(box.minX(), box.minY(), box.minZ()));
+         return target != null && CinematicBlocks.inert(target.state());
+      });
+      info.addProperty("commands", rise.commands().size());
+      info.addProperty("cinematic", "rises in " + (rise.layerStarts().size() + 1) + " steps");
+      return rise;
    }
 
    static void requireWorld(Args args, ClientLevel level) {
@@ -1385,7 +1474,7 @@ public final class BuilderTools {
 
          message.append(".\nReplacing a container deletes its items. Build around it or empty it first. ")
             .append("Only if the items may go: allow_container_loss=true (ask the user).");
-         throw new ToolException(message.toString());
+         throw new ToolException(message.toString(), "containers", full.size() + unknown.size());
       }
 
       return contents;
@@ -1838,14 +1927,22 @@ public final class BuilderTools {
    }
 
    static JsonElement waitFor(BuildQueue.Job job, int seconds) throws Exception {
-      try {
-         return (JsonElement)job.done().get(seconds, TimeUnit.SECONDS);
-      } catch (TimeoutException e) {
-         JsonObject status = onClient(BuildQueue::status);
-         status.addProperty("state", "running");
-         status.addProperty("job_id", job.id());
-         status.addProperty("hint", "The build is still being sent. Call build_status with wait_seconds to wait for it.");
-         return status;
+      long deadline = System.currentTimeMillis() + seconds * 1000L;
+      while (true) {
+         try {
+            return job.done().get(Math.max(1, Math.min(500, deadline - System.currentTimeMillis())), TimeUnit.MILLISECONDS);
+         } catch (TimeoutException e) {
+            // Behind a pause there is nothing to wait for; the agent should hear about it now.
+            boolean paused = onClient(BuildQueue::pausedMillis) >= PAUSE_NOTICED_MILLIS;
+            if (paused || System.currentTimeMillis() >= deadline) {
+               JsonObject status = onClient(BuildQueue::status);
+               status.addProperty("state", "running");
+               status.addProperty("job_id", job.id());
+               status.addProperty("hint", paused ? PAUSED_HINT
+                  : "The build is still being sent. Call build_status with wait_seconds to wait for it.");
+               return status;
+            }
+         }
       }
    }
 
@@ -2078,17 +2175,53 @@ public final class BuilderTools {
       }
 
       int wait = Math.min(Math.max(args.integer("wait_seconds", 0), 0), 100);
-      long deadline = System.currentTimeMillis() + wait * 1000L;
+      long started = System.currentTimeMillis();
+      long deadline = started + wait * 1000L;
 
       JsonObject status;
       for (status = onClient(BuildQueue::status);
          System.currentTimeMillis() < deadline && (!status.get("current").isJsonNull() || status.get("queued_jobs").getAsInt() > 0);
          status = onClient(BuildQueue::status)
       ) {
+         if (status.has("paused") && onClient(BuildQueue::pausedMillis) >= PAUSE_NOTICED_MILLIS
+            && System.currentTimeMillis() >= Math.min(deadline, started + PAUSE_WAIT_MILLIS)) {
+            break;
+         }
+
          Thread.sleep(500L);
       }
 
+      if (status.has("paused")) {
+         status.addProperty("hint", PAUSED_HINT);
+      }
+
       return status;
+   }
+
+   private static JsonElement broadcastStatus(Args args) throws Exception {
+      boolean progress = args.has("progress");
+      if (!args.has("message") && !progress && !args.has("stage") && !args.has("bossbar") && !args.bool("clear", false) && !args.bool("sound", false)) {
+         throw new ToolException("Give message, progress, stage, bossbar, sound or clear.");
+      }
+
+      int percent = progress ? args.integer("progress", 0) : -1;
+      if (progress && (percent < 0 || percent > 100)) {
+         throw new ToolException("progress must be 0..100");
+      }
+
+      ShowCommands.Tone tone = args.has("tone") ? ShowCommands.Tone.parse(args.string("tone")) : ShowCommands.Tone.INFO;
+      if (tone == null) {
+         throw new ToolException("tone must be info, success, warning or error");
+      }
+
+      LiveShow.Announcement what = new LiveShow.Announcement(
+         args.has("message") ? args.string("message") : null, percent, args.has("stage") ? args.string("stage") : null, tone,
+         args.has("speaker") ? args.string("speaker") : null, args.bool("clear", false),
+         args.has("bossbar") ? args.bool("bossbar", false) : null, args.bool("sound", false));
+      return onClient(() -> {
+         self();
+         return LiveShow.announce(what);
+      });
    }
 
    /** What an undo will do, worked out before anything is taken off the history. */
@@ -2110,10 +2243,24 @@ public final class BuilderTools {
       }
 
       Integer id = args.has("id") ? args.integer("id", 0) : null;
+      List<BuildQueue.Job> jobs = this.startUndo(steps, id, changed, args.bool("allow_container_loss", false));
+      JsonArray results = new JsonArray();
+
+      for (BuildQueue.Job job : jobs) {
+         results.add(waitFor(job, 100));
+      }
+
+      JsonObject o = new JsonObject();
+      o.add("undone", results);
+      o.add("remaining_history", this.undo.list());
+      return o;
+   }
+
+   private List<BuildQueue.Job> startUndo(int steps, Integer id, String changed, boolean allowLoss) throws Exception {
       UndoPlan plan = onClient(() -> this.planUndo(steps, id, changed));
       // Contents of containers that the undo removes are only lost with permission.
-      guardContainers(plan.containers(), args.bool("allow_container_loss", false), "Nothing was undone", plan.expectedItems());
-      List<BuildQueue.Job> jobs = onClient(() -> {
+      guardContainers(plan.containers(), allowLoss, "Nothing was undone", plan.expectedItems());
+      return onClient(() -> {
          ClientLevel level = level();
          if (level != plan.level()) {
             throw new ToolException("Nothing was undone: the player changed dimension or world.");
@@ -2159,7 +2306,7 @@ public final class BuilderTools {
             }
 
             this.undo.remove(entry);
-            BuildQueue.Job job = BuildQueue.enqueue("undo " + entry.label(), commands, info, restore);
+            BuildQueue.Job job = BuildQueue.enqueue("undo " + entry.label(), commands, info, restore, BuildSession.Kind.UNDO, null);
             // An undo that was cut short has to stay possible.
             job.done().thenAccept(status -> {
                if (status.get("state").getAsString().startsWith("cancelled")) {
@@ -2173,16 +2320,6 @@ public final class BuilderTools {
 
          return queued;
       });
-      JsonArray results = new JsonArray();
-
-      for (BuildQueue.Job job : jobs) {
-         results.add(waitFor(job, 100));
-      }
-
-      JsonObject o = new JsonObject();
-      o.add("undone", results);
-      o.add("remaining_history", this.undo.list());
-      return o;
    }
 
    static String clearCommand(BlockPos pos) {
@@ -2228,7 +2365,7 @@ public final class BuilderTools {
       for (UndoHistory.Entry entry : entries) {
          if (!entry.world().equals(here)) {
             throw new ToolException("Nothing was undone: undo entry " + entry.id() + " (" + entry.label() + ") belongs to "
-               + entry.world() + " and the player is in " + here + ". Go there first; the history is unchanged.");
+               + entry.world() + " and the player is in " + here + ". Go there first; the history is unchanged.", "elsewhere", entry.label());
          }
       }
 
@@ -2268,7 +2405,8 @@ public final class BuilderTools {
       if (!conflicts.isEmpty() && changed.equals("refuse")) {
          throw new ToolException("Nothing was undone: " + conflicts.size() + " block(s) were changed by somebody after the build, "
             + "and undo would overwrite them:\n  " + String.join("\n  ", conflicts.subList(0, Math.min(15, conflicts.size())))
-            + "\nAsk the user, then repeat with changed=keep (undo the rest, leave these) or changed=overwrite (undo these too).");
+            + "\nAsk the user, then repeat with changed=keep (undo the rest, leave these) or changed=overwrite (undo these too).",
+            "changed", conflicts.size());
       }
 
       return new UndoPlan(level, entries, restore, new ArrayList<>(containers), expectedItems);
@@ -2285,6 +2423,10 @@ public final class BuilderTools {
       String refused = CommandGuard.refusal(cmd);
       if (refused == null) {
          refused = RawCommands.refusal(cmd);
+      }
+
+      if (refused == null && cmd.split("\\s", 2)[0].equalsIgnoreCase("mcpbuilder")) {
+         refused = "Not sent: /mcpbuilder is the player's own control over the builds. Ask the user to use it.";
       }
 
       if (refused != null) {
