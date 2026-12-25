@@ -1,7 +1,6 @@
 package com.mcpbuilder.client;
 
 import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mcpbuilder.Config;
 import com.mcpbuilder.McpBuilder;
@@ -40,7 +39,8 @@ public final class BuildQueue {
    private static final int SETTLE_LIMIT_TICKS = 60;
    private static final Deque<BuildQueue.Job> queue = new ArrayDeque<>();
    private static BuildQueue.Job current;
-   private static BuildQueue.Job last;
+   /** How the newest ended job ended. Only the report: a job holds its commands and the world it was planned in. */
+   private static JsonObject last;
    private static int nextId = 1;
    private static final List<List<String>> captures = new CopyOnWriteArrayList<>();
    private static final List<DeferredAction> deferred = new ArrayList<>();
@@ -48,10 +48,10 @@ public final class BuildQueue {
    private static final List<Listener> listeners = new CopyOnWriteArrayList<>();
    private static long tick;
    private static int playerStops;
-   /** The latest finished jobs, so that whoever waits for one is not told about another. */
-   private static final Map<Integer, BuildQueue.Job> ended = new java.util.LinkedHashMap<>() {
+   /** Reports of the latest finished jobs, so that whoever waits for one is not told about another. */
+   private static final Map<Integer, JsonObject> ended = new java.util.LinkedHashMap<>() {
       @Override
-      protected boolean removeEldestEntry(Map.Entry<Integer, BuildQueue.Job> eldest) {
+      protected boolean removeEldestEntry(Map.Entry<Integer, JsonObject> eldest) {
          return this.size() > 64;
       }
    };
@@ -99,9 +99,7 @@ public final class BuildQueue {
       job.expected = expected == null || expected.isEmpty() ? null : expected;
       job.box = box(job.expected);
       if (commands.isEmpty()) {
-         ended.put(job.id, job);
-         job.done.complete(job.status("done"));
-         last = job;
+         report(job, "done", true);
          return job;
       } else {
          queue.add(job);
@@ -133,8 +131,7 @@ public final class BuildQueue {
          }
       }
 
-      BuildQueue.Job job = ended.get(id);
-      return job == null ? null : job.done.getNow(null);
+      return ended.get(id);
    }
 
    private static JsonObject waiting(BuildQueue.Job job) {
@@ -159,7 +156,7 @@ public final class BuildQueue {
          o.addProperty("paused_seconds", pausedMillis() / 1000);
       }
 
-      o.add("last_finished", last == null ? null : (JsonElement)last.done.getNow(null));
+      o.add("last_finished", last);
       return o;
    }
 
@@ -172,20 +169,19 @@ public final class BuildQueue {
       stopped.addAll(queue);
       queue.clear();
       pause.clear();
-      if (current != null) {
-         last = current;
-         current = null;
-      }
-
+      BuildQueue.Job running = current;
+      current = null;
       // The newest first: whoever puts an undo entry back finds the history in its old order.
       for (int i = stopped.size() - 1; i >= 0; i--) {
-         finish(stopped.get(i), "cancelled: " + reason, null, Map.of());
+         finish(stopped.get(i), "cancelled: " + reason, null, Map.of(), stopped.get(i) == running);
       }
 
       return stopped.size();
    }
 
-   private static void finish(BuildQueue.Job job, String state, PlacementCheck.Result check, Map<BlockPos, BlockState> wrong) {
+   /** @param newest whether build_status names it as the job that finished last */
+   private static void finish(BuildQueue.Job job, String state, PlacementCheck.Result check, Map<BlockPos, BlockState> wrong,
+                              boolean newest) {
       for (Listener listener : listeners) {
          try {
             listener.finished(job, state.startsWith("cancelled"), check, wrong);
@@ -195,10 +191,17 @@ public final class BuildQueue {
          }
       }
 
-      ended.put(job.id, job);
-      job.expected = null; // large, and nobody compares it any more
-      job.wrong = Map.of();
-      job.done.complete(job.status(state));
+      report(job, state, newest);
+   }
+
+   private static void report(BuildQueue.Job job, String state, boolean newest) {
+      JsonObject report = job.status(state);
+      ended.put(job.id, report);
+      if (newest) {
+         last = report;
+      }
+
+      job.done.complete(report);
    }
 
    private static Box box(Map<BlockPos, BlockState> cells) {
@@ -342,9 +345,8 @@ public final class BuildQueue {
             boolean allAnswered = current.succeeded + current.failed + current.noChange >= current.commands.size();
             if ((allAnswered || --current.grace <= 0) && settled(current, mc)) {
                BuildQueue.Job job = current;
-               last = job;
                current = null;
-               finish(job, "done", job.check, job.wrong);
+               finish(job, "done", job.check, job.wrong, true);
             }
          }
       } else {
@@ -381,18 +383,16 @@ public final class BuildQueue {
    private static void cancelElsewhere(Object level) {
       if (current != null && current.level != level) {
          BuildQueue.Job job = current;
-         last = job;
          current = null;
-         finish(job, elsewhere(job), null, Map.of());
+         finish(job, elsewhere(job), null, Map.of(), true);
       }
 
       Iterator<BuildQueue.Job> it = queue.iterator();
       while (it.hasNext()) {
          BuildQueue.Job job = it.next();
          if (job.level != level) {
-            last = job;
             it.remove();
-            finish(job, elsewhere(job), null, Map.of());
+            finish(job, elsewhere(job), null, Map.of(), true);
          }
       }
    }

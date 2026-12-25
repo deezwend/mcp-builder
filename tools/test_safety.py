@@ -125,14 +125,14 @@ class BlockDataTests(unittest.TestCase):
     def test_replace_filter_writes_nothing(self):
         bp = {"block_entities": [{"pos": [0, 0, 0], "snbt": "{}"}]}
         with patch.object(server, "mod_tool") as mod:
-            text = server.write_blueprint_data(bp, [0, 0, 0], "none", args={"replace_filter": ["minecraft:air"]})
+            text, _ = server.write_blueprint_data(bp, [0, 0, 0], "none", args={"replace_filter": ["minecraft:air"]})
         mod.assert_not_called()
         self.assertIn("not written", text)
 
     def test_old_mod_is_reported(self):
         bp = {"block_entities": [{"pos": [0, 0, 0], "snbt": "{}"}]}
         with patch.object(server, "_mod_has", return_value=False):
-            self.assertIn("needs MCP Builder mod 0.9.0", server.write_blueprint_data(bp, [0, 0, 0], "none"))
+            self.assertIn("needs MCP Builder mod 0.9.0", server.write_blueprint_data(bp, [0, 0, 0], "none")[0])
 
 
 class AgingTests(unittest.TestCase):

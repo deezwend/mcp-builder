@@ -958,13 +958,14 @@ def finish_build(initial, wait_seconds: int) -> str:
     """initial is a build tool result; wait if still running; return text."""
     if isinstance(initial, dict) and initial.get("dry_run"):
         return format_dry_run(initial)
-    if isinstance(initial, dict) and initial.get("state") == "running":
-        job = job_outcome(wait_job(wait_seconds, job_id=initial.get("job_id")), initial.get("job_id"))
-        if job.get("state") == "running":
-            return summarize_job(job) + ("\n  (still running, but paused)" if is_paused(job)
-                                         else "\n  (still running; call job to wait more)")
-        return summarize_job(job)
-    return summarize_job(initial)
+    return build_text(finished_job(initial, wait_seconds))
+
+
+def build_text(job) -> str:
+    text = summarize_job(job)
+    if isinstance(job, dict) and job.get("state") == "running":
+        text += "\n  (still running, but paused)" if is_paused(job) else "\n  (still running; call job to wait more)"
+    return text
 
 
 # --------------------------------------------------------------------------- #
@@ -1096,21 +1097,39 @@ def add_block_data(bp: dict, a, b) -> str:
     return "\n".join(lines)
 
 
-def write_blueprint_data(bp: dict, origin, rotation: str, world=None, args=None) -> str:
-    """Send the blueprint's block data behind the blocks. Returns text to append to the build result."""
+DATA_LATER = ("When the cause is gone, build(resume=true) writes it (and puts back what is missing of the last tile). "
+              "If the player stopped or undid the build, ask the user first.")
+
+
+def write_blueprint_data(bp: dict, origin, rotation: str, world=None, args=None, player_stops=None) -> tuple[str, bool]:
+    """Send the blueprint's block data behind the blocks.
+
+    world and player_stops are those of the build: the data must not go to another world, nor onto blocks the
+    player has stopped or undone since. Returns text to append to the build result, and whether the data still
+    has to be written.
+    """
     entries = bp.get("block_entities")
     if not entries:
-        return ""
+        return "", False
     if args and args.get("replace_filter"):
         return ("\nblock data not written: with replace_filter some cells may still hold other blocks, and their "
-                "chests or signs would be overwritten.")
+                "chests or signs would be overwritten."), False
     if not _mod_has("write_block_data"):
-        return "\nblock data (sign text, chest contents) not written: needs MCP Builder mod 0.9.0 or newer."
+        return "\nblock data (sign text, chest contents) not written: needs MCP Builder mod 0.9.0 or newer.", False
     payload = {"entries": entries, "origin": origin, "rotation": rotation}
     if world:
         payload["expect_world"] = world
-    res = mod_tool("write_block_data", payload, timeout=130)
-    return f"\nblock data for {len(entries)} block(s):\n" + summarize_job(res)
+    if player_stops is not None:
+        payload["expect_player_stops"] = player_stops
+    try:
+        res = mod_tool("write_block_data", payload, timeout=130)
+    except ModError as exc:
+        # The blocks stand; their report must not be lost together with the data.
+        return f"\nblock data (sign text, chest contents) NOT written: {exc}\n{DATA_LATER}", True
+    text = f"\nblock data for {len(entries)} block(s):\n" + summarize_job(res)
+    if isinstance(res, dict) and job_stopped(res.get("state")):
+        return f"{text}\nblock data NOT complete. {DATA_LATER}", True
+    return text, False
 
 
 def blueprint_stats(bp: dict) -> tuple[int, int, int]:
@@ -1212,9 +1231,13 @@ def _format_tile_reports(acc: dict) -> list[str]:
     return lines
 
 
-def _save_build_state(bp, origin, rotation, extra, tile: int, chunk: int, world) -> None:
+def _save_build_state(bp, origin, rotation, extra, tile: int, chunk: int, world, player_stops=None) -> None:
+    """player_stops: given when the build was not stopped, so that resume notices a stop that comes later.
+
+    After a stop it is left out: the agent was told to ask the user, and resuming is then their decision.
+    """
     state = {"blueprint": bp, "origin": origin, "rotation": rotation, "extra_args": extra,
-             "tile": tile, "chunk": chunk, "world": world}
+             "tile": tile, "chunk": chunk, "world": world, "player_stops": player_stops}
     (STATE_DIR / "last_build.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
 
 
@@ -1230,8 +1253,10 @@ def stopped_text(tile: int, tiles: int, state: str) -> str:
 
 
 def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: int, extra_args: dict | None = None,
-                start: int = 0, world: str | None = None):
-    """Place a blueprint in tiles; returns (summary text, done bool).
+                start: int = 0, world: str | None = None, player_stops: int | None = None):
+    """Place a blueprint in tiles and write its block data; returns (summary text, done bool).
+
+    player_stops is how often the player had pressed cancel or undo when the first tile was queued (mod 0.14.0+).
 
     A tile number only means something together with the chunk size it was cut with, so both are saved for
     resume, as is the world the build began in (mod 0.9.0+): later tiles must not go anywhere else.
@@ -1248,7 +1273,6 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
         "seats": [], "incomplete_parts": [], "support_issues": [], "issue_sigs": set(),
     }
     extra = {k: v for k, v in (extra_args or {}).items() if k not in ("origin", "rotation", "expect_world")}
-    player_stops = None  # how often the player had pressed cancel or undo when the first tile was queued
     for n in range(start, len(tiles)):
         dy, dz, layers = tiles[n]
         rdx, rdy, rdz = _rotate_offset(0, dy, dz, rotation)
@@ -1267,8 +1291,9 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
         try:
             res = mod_tool("place_blueprint", args, timeout=130)
         except ModError as exc:
-            _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
-            if STOPPED_BY_PLAYER in str(exc):
+            by_player = STOPPED_BY_PLAYER in str(exc)
+            _save_build_state(bp, origin, rotation, extra, n, max_cells, world, None if by_player else player_stops)
+            if by_player:
                 return stopped_text(n, len(tiles), "stopped by the player between two tiles"), False
             raise ModError(f"{exc}\nStopped at tile {n + 1}/{len(tiles)}; the tiles before it were sent. "
                            "Fix the cause, then build(resume=true) continues from this tile.") from exc
@@ -1295,7 +1320,7 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
                 _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
                 return stopped_text(n, len(tiles), state), False
             if state == "running":
-                _save_build_state(bp, origin, rotation, extra, n, max_cells, world)
+                _save_build_state(bp, origin, rotation, extra, n, max_cells, world, player_stops)
                 return (
                     f"partial: placed {n + 1}/{len(tiles)} tiles, ~{total_cells} blocks planned, "
                     f"commands sent {commands}, succeeded {succeeded}, failed {failed}\n"
@@ -1304,7 +1329,7 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
                     + (" Then build(resume=true) sends the remaining tiles." if is_paused(res) else "")
                 ), False
         if time.time() >= deadline and n + 1 < len(tiles):
-            _save_build_state(bp, origin, rotation, extra, n + 1, max_cells, world)
+            _save_build_state(bp, origin, rotation, extra, n + 1, max_cells, world, player_stops)
             return (
                 f"partial: {n + 1}/{len(tiles)} tiles sent (~{total_cells} blocks, "
                 f"{commands} commands). Time budget reached; call build(resume=true) to continue."
@@ -1330,7 +1355,10 @@ def build_tiles(bp: dict, origin, rotation: str, max_cells: int, wait_seconds: i
         lines += [f"  - {e}" for e in errors[:8]]
     lines += format_placed(placed)
     lines += _format_tile_reports(acc)
-    return "\n".join(lines), True
+    data_text, data_missing = write_blueprint_data(bp, origin, rotation, world, extra, player_stops)
+    if data_missing:
+        _save_build_state(bp, origin, rotation, extra, len(tiles) - 1, max_cells, world)
+    return "\n".join(lines) + data_text, True
 
 
 # --------------------------------------------------------------------------- #
@@ -1903,11 +1931,9 @@ def t_build(args):
             raise ToolInput(f"The saved build says tile {start + 1}, but the blueprint has {total}. Nothing was sent. "
                             f"Verify the build and delete {path} if it is finished.")
         text, done = build_tiles(bp, state["origin"], state.get("rotation", "none"), chunk, wait_seconds,
-                                 extra_args=state.get("extra_args"), start=start, world=state.get("world"))
+                                 extra_args=state.get("extra_args"), start=start, world=state.get("world"),
+                                 player_stops=state.get("player_stops"))
         mark_mutation()
-        if done:
-            text += write_blueprint_data(bp, state["origin"], state.get("rotation", "none"), state.get("world"),
-                                         state.get("extra_args"))
         return text
 
     bp = blueprint_from_args(args)
@@ -1958,18 +1984,27 @@ def t_build(args):
         }
         payload.update(common)
         res = mod_tool("place_blueprint", payload, timeout=130)
-        text = finish_build(res, wait_seconds)
+        job = finished_job(res, wait_seconds)
+        job = job if isinstance(job, dict) else {}
+        text = build_text(job or res)
         mark_mutation()
-        if not text.startswith(("state=cancelled", "state=unknown")):
-            text += write_blueprint_data(bp, origin, rotation, res.get("world") if isinstance(res, dict) else None, args)
+        running = job.get("state") == "running"
+        world, player_stops = job.get("world"), job.get("player_stops")
+        if running and is_paused(job) and bp.get("block_entities"):
+            _save_build_state(bp, origin, rotation, common, 0, chunk_limit, world, player_stops)
+            text += ("\nblock data (sign text, chest contents) not written yet: the build is paused. "
+                     "When the player has resumed it and it is done, build(resume=true) writes it.")
+        elif not job_stopped(job.get("state")):
+            data_text, data_missing = write_blueprint_data(bp, origin, rotation, world, args, player_stops)
+            text += data_text
+            if data_missing:
+                _save_build_state(bp, origin, rotation, common, 0, chunk_limit, world)
         if args.get("walk"):
-            text += ("\nwalk not checked yet: the build is still running." if "still running" in text
+            text += ("\nwalk not checked yet: the build is still running." if running
                      else "\n" + walk_after_build({**args, "origin": origin}))
         return f"blueprint {sx}x{sy}x{sz} ({blocks} blocks)\n{text}{fix_note}{blueprint_lint_text(bp, 8)}"
     text, done = build_tiles(bp, origin, rotation, chunk_limit, wait_seconds, extra_args=common)
     mark_mutation()
-    if done:
-        text += write_blueprint_data(bp, origin, rotation, None, args)
     if args.get("walk"):
         text += "\n" + (walk_after_build({**args, "origin": origin}) if done else "walk not checked yet: finish the build, then call walk.")
     return (f"blueprint {sx}x{sy}x{sz} ({blocks} blocks, chunked at {chunk_limit})\n{text}"

@@ -8,7 +8,10 @@
 Presses keys and types commands through run/test-input.txt (see TestInput). Talks to port 25591 only.
 """
 import json
+import os
 import pathlib
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -220,6 +223,27 @@ def confirmed():
         check("F9 between two parts stops the next one", "stopped by the player" in str(error), error)
     after = call("place_blocks", blocks=[[250, 100, 246, "minecraft:stone"]])
     check("a new build is not affected", after["state"] == "done", after)
+    sign = [{"pos": [250, 100, 246], "snbt": '{id:"minecraft:chest"}'}]
+    for what, guard, word in (("after a stop", {"expect_player_stops": first["player_stops"]}, "stopped by the player"),
+                              ("in another world", {"expect_world": "elsewhere"}, "elsewhere")):
+        try:
+            call("write_block_data", entries=sign, **guard)
+            check("block data is refused " + what, False)
+        except RuntimeError as error:
+            check("block data is refused " + what, word in str(error), error)
+
+
+def memory():
+    print("Ended jobs leave only their report behind")
+    ids = [call("place_blocks", blocks=[[202, 100, 230, "minecraft:stone" if i % 2 else "minecraft:dirt"]])["job_id"] for i in range(20)]
+    check("each can still be asked about", all(call("build_status", job_id=i).get("job", {}).get("job_id") == i for i in ids))
+    listening = subprocess.run(["netstat", "-ano"], capture_output=True, text=True).stdout
+    pid = next(line.split()[-1] for line in listening.splitlines() if ":25591 " in line and "LISTEN" in line)
+    time.sleep(3)
+    jcmd = shutil.which("jcmd") or str(pathlib.Path(os.environ["JAVA_HOME"]) / "bin" / "jcmd")
+    lines = subprocess.run([jcmd, pid, "GC.class_histogram"], capture_output=True, text=True).stdout.splitlines()
+    alive = sum(int(line.split()[1]) for line in lines if "client.BuildQueue$Job " in line + " ")
+    check("the jobs themselves are gone from memory", len(lines) > 100 and alive <= 2, f"{alive} of {len(ids)} alive")
 
 
 def sessions():
@@ -366,7 +390,7 @@ if __name__ == "__main__":
         call("run_command", command="gamemode spectator")  # does not fall
         call("run_command", command="tp @s 220 180 196 0 30")
         time.sleep(3)
-        parts = {"pausing": pausing, "confirmed": confirmed, "sessions": sessions, "cinematic": cinematic, "looks": looks, "leaving": leaving}
+        parts = {"pausing": pausing, "confirmed": confirmed, "memory": memory, "sessions": sessions, "cinematic": cinematic, "looks": looks, "leaving": leaving}
         for part in sys.argv[1:] or parts:
             parts[part]()
     print(f"\n{passed} passed, {failed} failed")

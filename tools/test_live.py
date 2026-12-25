@@ -111,8 +111,7 @@ class StoppedTests(LiveTestCase):
         self.assertNotIn("NOT", server.t_undo({}))
 
 
-class OtherJobTests(LiveTestCase):
-    """The newest finished job is the player's undo, not the build the bridge waits for."""
+class BuildTestCase(LiveTestCase):
     UNDO = {"state": "done", "job_id": 8, "label": "undo place_blueprint", "commands_sent": 40, "commands_total": 40}
     BP = {"palette": {"#": "minecraft:stone"}, "layers": [["#" * 60] * 50 for _ in range(10)]}
 
@@ -127,6 +126,10 @@ class OtherJobTests(LiveTestCase):
 
     def tiles_sent(self):
         return sum(name == "place_blueprint" for name, _ in self.calls)
+
+
+class OtherJobTests(BuildTestCase):
+    """The newest finished job is the player's undo, not the build the bridge waits for."""
 
     def test_f10_stops_a_tiled_build(self):
         self.answers["build_status"] = {"current": None, "last_finished": self.UNDO, "job": STOPPED}
@@ -173,6 +176,102 @@ class OtherJobTests(LiveTestCase):
         self.assertNotIn("expect_player_stops", self.calls[0][1])
         self.assertEqual(self.calls[1][1]["expect_player_stops"], 4)
         self.assertEqual(self.tiles_sent(), 2)
+
+
+class BlockDataTests(BuildTestCase):
+    """Sign texts and chest contents go only onto the build they belong to."""
+    DONE = {"state": "done", "job_id": 7, "player_stops": 4, "world": "a/overworld", "blocks_to_change": 1}
+    DATA = [{"pos": [0, 0, 0], "snbt": "{}"}]
+    SMALL = {"palette": {"#": "minecraft:chest"}, "layers": [["#"]], "block_entities": DATA}
+    REFUSED = "Nothing was sent: the build was stopped by the player in the game (cancel or undo)."
+
+    def setUp(self):
+        super().setUp()
+        self.answers["place_blueprint"] = self.DONE
+        self.answers["write_block_data"] = {"state": "done", "job_id": 8}
+        self.state = server.STATE_DIR / "last_build.json"
+
+    def build(self, bp=None, **args):
+        with patch.object(server, "blueprint_from_args", lambda _: dict(bp or self.SMALL)), \
+                patch.object(server, "require_new_mod", lambda what: None):
+            return server.t_build({"origin": [0, 64, 0], "auto_fix": False, **args})
+
+    def sent(self):
+        return [args for name, args in self.calls if name == "write_block_data"]
+
+    def assert_guarded(self):
+        self.assertEqual([(a.get("expect_world"), a.get("expect_player_stops")) for a in self.sent()], [("a/overworld", 4)])
+
+    def test_a_single_build_hands_on_its_world_and_stops(self):
+        self.build()
+        self.assert_guarded()
+
+    def test_they_also_come_from_a_job_that_had_to_be_waited_for(self):
+        self.answers["place_blueprint"] = RUNNING  # this answer names neither
+        self.answers["build_status"] = {"current": None, "last_finished": None, "job": self.DONE}
+        self.build()
+        self.assert_guarded()
+
+    def test_a_tiled_build_hands_them_on_as_well(self):
+        text = self.build({**self.BP, "block_entities": self.DATA})
+        self.assertEqual(self.tiles_sent(), 5)
+        self.assert_guarded()
+        self.assertIn("block data for 1 block(s)", text)
+        self.assertFalse(self.state.exists())
+
+    def test_a_paused_build_gets_its_data_with_resume(self):
+        self.answers["place_blueprint"] = RUNNING
+        self.answers["build_status"] = {"current": PAUSED, "paused": True, "queued_jobs": 0,
+                                        "job": {**self.DONE, "state": "running", "paused": True}}
+        text = self.build(walk={"to": [1, 64, 1]})
+        self.assertEqual(self.sent(), [])
+        self.assertIn("not written yet: the build is paused", text)
+        self.assertIn("walk not checked yet", text)
+        self.answers["place_blueprint"] = self.DONE
+        self.answers["build_status"] = {"current": None, "last_finished": self.DONE, "queued_jobs": 0}
+        server.t_build({"resume": True})
+        self.assert_guarded()
+        self.assertFalse(self.state.exists())
+
+    def test_refused_data_does_not_hide_the_build_and_can_be_written_later(self):
+        for bp in (self.SMALL, {**self.BP, "block_entities": self.DATA}):
+            def mod(name, args=None, timeout=0):
+                if name == "write_block_data":
+                    raise server.ModError(self.REFUSED)
+                return dict(self.DONE)
+            with patch.object(server, "mod_tool", mod):
+                text = self.build(bp)
+            self.assertIn("NOT written: " + self.REFUSED, text)
+            self.assertIn("ask the user first", text)
+            self.assertIn("blueprint ", text)
+            self.assertTrue(self.state.exists())
+            self.answers["build_status"] = {"current": None, "last_finished": None, "queued_jobs": 0}
+            self.calls.clear()
+            server.t_build({"resume": True})
+            self.assertEqual((self.tiles_sent(), len(self.sent())), (1, 1))
+
+    def test_data_the_player_stopped_is_reported_as_incomplete(self):
+        self.answers["write_block_data"] = STOPPED
+        self.assertIn("block data NOT complete", self.build())
+        self.assertTrue(self.state.exists())
+
+    def test_resume_notices_a_stop_that_came_after_the_build_was_left_running(self):
+        self.answers["place_blueprint"] = RUNNING
+        self.answers["build_status"] = {"current": None, "job": {**self.DONE, "state": "running"}}
+        self.build({**self.BP, "block_entities": self.DATA})
+        self.answers["build_status"] = {"current": None, "last_finished": STOPPED, "queued_jobs": 0}
+        self.answers["place_blueprint"] = {**self.DONE, "player_stops": 5}
+
+        def mod(name, args=None, timeout=0):
+            if name == "place_blueprint" and args.get("expect_player_stops", 5) != 5:
+                raise server.ModError(self.REFUSED)
+            return self.fake(name, args, timeout)
+        with patch.object(server, "mod_tool", mod):
+            self.calls.clear()
+            self.assertIn("STOPPED at tile 1/5", server.t_build({"resume": True}))
+            self.assertEqual(self.tiles_sent(), 0)
+            # The agent asked, the user agreed: a second resume is their decision.
+            self.assertIn("built 5 tile(s)", server.t_build({"resume": True}))
 
 
 class AnnounceTests(LiveTestCase):

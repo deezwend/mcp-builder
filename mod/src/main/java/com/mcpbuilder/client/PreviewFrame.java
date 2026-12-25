@@ -44,6 +44,10 @@ public final class PreviewFrame {
 
    static void onFrame(RenderFrameEvent.Pre event) {
       Minecraft mc = Minecraft.getInstance();
+      if (hidden != null && hidden != BuildQueue.running()) {
+         hidden = null; // it ended, and would keep its world in memory
+      }
+
       if (mc.level == null) {
          planned = null;
          hidden = null;
