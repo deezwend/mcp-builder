@@ -1,7 +1,9 @@
 import java.lang.reflect.Constructor;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.Bootstrap;
@@ -12,27 +14,44 @@ import net.neoforged.fml.loading.LoadingModList;
 
 /**
  * Offline checks against the real Minecraft block code: ./gradlew harness
+ * Only some of them: ./gradlew harness --args="live safety"
  * Starts just enough of the game (blocks and vanilla block tags), then runs the check classes.
  */
 public final class Harness {
+   private interface Checks {
+      void run() throws Exception;
+   }
+
    private static int passed;
    private static int failed;
 
    public static void main(String[] args) throws Exception {
       boot();
-      ConnectionChecks.run();
-      WalkChecksOffline.run();
-      ShapeChecks.run();
-      GapChecks.run();
-      RoundTwoChecks.run();
-      StairChecks.run();
-      WindowChecks.run();
-      ThinChecks.run();
-      SafetyChecks.run();
-      FeatureChecks.run();
-      TraversalChecks.run();
-      BlockData.run(List.of(args).contains("dump"));
-      CompilerCrossCheck.run();
+      List<String> wanted = List.of(args);
+      Map<String, Checks> all = new LinkedHashMap<>();
+      all.put("connection", ConnectionChecks::run);
+      all.put("walk", WalkChecksOffline::run);
+      all.put("shape", ShapeChecks::run);
+      all.put("gap", GapChecks::run);
+      all.put("round-two", RoundTwoChecks::run);
+      all.put("stair", StairChecks::run);
+      all.put("window", WindowChecks::run);
+      all.put("thin", ThinChecks::run);
+      all.put("safety", SafetyChecks::run);
+      all.put("feature", FeatureChecks::run);
+      all.put("traversal", TraversalChecks::run);
+      all.put("live", LiveChecks::run);
+      all.put("block-data", () -> BlockData.run(wanted.contains("dump")));
+      all.put("compiler", CompilerCrossCheck::run);
+      boolean some = wanted.stream().anyMatch(all::containsKey);
+      for (var entry : all.entrySet()) {
+         if (!some || wanted.contains(entry.getKey())) {
+            long start = System.nanoTime();
+            entry.getValue().run();
+            System.out.println("  (" + entry.getKey() + ": " + (System.nanoTime() - start) / 1_000_000 + " ms)");
+         }
+      }
+
       System.out.println();
       System.out.println(passed + " passed, " + failed + " failed");
       System.exit(failed == 0 ? 0 : 1);

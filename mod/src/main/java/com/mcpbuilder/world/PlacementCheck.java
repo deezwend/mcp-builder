@@ -63,6 +63,11 @@ public final class PlacementCheck {
    }
 
    public static Result compare(WorldView world, Map<BlockPos, BlockState> expected) {
+      return compare(world, expected, null);
+   }
+
+   /** @param wrongCells receives every cell where the planned block did not land, with the planned state; may be null */
+   public static Result compare(WorldView world, Map<BlockPos, BlockState> expected, Map<BlockPos, BlockState> wrongCells) {
       int checked = 0;
       int wrong = 0;
       int unloaded = 0;
@@ -84,6 +89,10 @@ public final class PlacementCheck {
          BlockState now = world.get(pos);
          if (!landed(now, planned)) {
             wrong++;
+            if (wrongCells != null) {
+               wrongCells.put(pos, planned);
+            }
+
             if (examples.size() < MAX_EXAMPLES) {
                examples.add(at(pos) + "planned " + name(planned) + ", found " + name(now));
             }
@@ -110,7 +119,7 @@ public final class PlacementCheck {
    }
 
    /** The planned block is there. Its state may have moved on (connections, an opened door), so only the block counts. */
-   static boolean landed(BlockState now, BlockState planned) {
+   public static boolean landed(BlockState now, BlockState planned) {
       if (now.getBlock() == planned.getBlock()) {
          return true;
       }

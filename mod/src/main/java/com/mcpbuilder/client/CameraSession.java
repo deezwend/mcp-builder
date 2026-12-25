@@ -530,6 +530,11 @@ public final class CameraSession {
       }
    }
 
+   /** The camera is away from the player to take pictures. */
+   static boolean running() {
+      return active != null;
+   }
+
    private static void onAfterLevel(RenderLevelStageEvent.AfterLevel event) {
       CameraSession s = active;
       if (s == null || s.reading) {

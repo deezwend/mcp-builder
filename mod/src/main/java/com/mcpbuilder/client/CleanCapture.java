@@ -19,6 +19,11 @@ public final class CleanCapture {
       pending.set(action);
    }
 
+   /** A picture of the bare world is taken in this frame; nothing of the mod's own may be drawn into it. */
+   public static boolean armed() {
+      return pending.get() != null;
+   }
+
    public static void cancel() {
       pending.set(null);
    }
